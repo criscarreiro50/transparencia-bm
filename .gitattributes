@@ -1,0 +1,3 @@
+# As migrations precisam manter o fim de linha LF em qualquer sistema:
+# o Prisma confere cada arquivo pelo conteudo exato (checksum).
+prisma/migrations/** text eol=lf

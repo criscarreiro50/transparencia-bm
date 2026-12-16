@@ -434,6 +434,12 @@ model Procurement {
 // ============================================================
 // CONTRACT — contratos firmados
 // ============================================================
+// ATENÇÃO: no banco, esta tabela tem também a coluna "search_vector"
+// (busca em português, gerada a partir de "object") e o índice
+// "contracts_search_vector_idx". Elas foram criadas por SQL na migration
+// 20261216180100_seguranca_e_busca e NÃO aparecem aqui de propósito.
+// Não podem ser removidas: se uma migration nova trouxer DROP delas,
+// apague essas linhas antes de aplicar.
 
 model Contract {
   id            String              @id @default(cuid())
@@ -631,6 +637,12 @@ model GazetteEdition {
 // ============================================================
 // GAZETTE ACT — atos extraídos de cada edição
 // ============================================================
+// ATENÇÃO: no banco, esta tabela tem também a coluna "search_vector"
+// (busca em português, gerada a partir de "text") e o índice
+// "gazette_acts_search_vector_idx". Elas foram criadas por SQL na migration
+// 20261216180100_seguranca_e_busca e NÃO aparecem aqui de propósito.
+// Não podem ser removidas: se uma migration nova trouxer DROP delas,
+// apague essas linhas antes de aplicar.
 
 model GazetteAct {
   id        String         @id @default(cuid())

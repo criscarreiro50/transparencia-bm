@@ -15,3 +15,8 @@ This block is written and re-added by `next dev` — verify at `node_modules/nex
 Upgrade reminders emitted by this project's installed Next.js CLI during `next dev` or `next build` are part of the `experimental.agentUpgrade` workflow. Follow these reminders' instructions while respecting user instructions declining upgrades.
 
 <!-- END:nextjs-agent-upgrade -->
+
+## Regras do banco
+
+1. **Colunas de busca.** As tabelas `contracts` e `gazette_acts` têm no banco a coluna `search_vector` e um índice GIN, criados por SQL manual e ausentes do `prisma/schema.prisma` de propósito. Toda migration que gerar `DROP` de `search_vector` (ou dos índices `contracts_search_vector_idx` e `gazette_acts_search_vector_idx`) deve ter essas linhas removidas antes de aplicar.
+2. **RLS.** Toda tabela nova precisa de RLS ligado (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) na mesma migration que a cria, sem nenhuma política para `anon` ou `authenticated`. O site lê o banco só pelo servidor, com o Prisma.
