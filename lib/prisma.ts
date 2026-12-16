@@ -20,10 +20,22 @@ function createPrismaClient(): PrismaClient {
   return new PrismaClient({ adapter });
 }
 
-// Em desenvolvimento, o Next.js recarrega os arquivos a cada mudança.
-// Guardar o cliente em globalThis evita abrir uma conexão nova a cada recarga.
-export const prisma = globalForPrisma.prisma ?? createPrismaClient();
-
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = prisma;
+// O cliente verdadeiro só é criado no primeiro uso. Guardar em globalThis
+// evita abrir uma conexão nova a cada recarga do Next.js em desenvolvimento.
+function getPrismaClient(): PrismaClient {
+  if (!globalForPrisma.prisma) {
+    globalForPrisma.prisma = createPrismaClient();
+  }
+  return globalForPrisma.prisma;
 }
+
+// "prisma" é um atalho: importar este arquivo não cria o cliente nem exige
+// DATABASE_URL. Assim o build funciona sem as variáveis do banco, e o erro
+// só aparece quando alguma página realmente consulta o banco.
+export const prisma = new Proxy({} as PrismaClient, {
+  get(_target, property) {
+    const client = getPrismaClient();
+    const value = Reflect.get(client, property, client);
+    return typeof value === "function" ? value.bind(client) : value;
+  },
+});
