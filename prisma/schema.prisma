@@ -1,0 +1,785 @@
+// ============================================================
+// transparencia-bm — Schema Prisma v1.1 (16/12/2026)
+// Portal "O Dinheiro é Nosso" — começa por Barra Mansa (RJ)
+// Banco: PostgreSQL (Supabase, projeto odinheiroenosso, São Paulo)
+//
+// Mudanças desde a v1.0:
+// 1. Multicidade: órgãos, lançamentos fiscais, repasses, Diário Oficial,
+//    Câmara e destaques ligados a um município (Municipality).
+//    Contratos, licitações e folha herdam o município pelo órgão (Agency).
+// 2. SourceDocument: cópia guardada de cada documento oficial
+//    (link oficial, caminho no Storage, hash, versões).
+// 3. Selo de confiança (ConfidenceLevel) + documentId em cada tabela de dados.
+// 4. ManualEntry: entrada manual no /admin, sempre com documento oficial
+//    anexado e segunda conferência antes de publicar.
+// ============================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 7: as URLs de conexão não ficam mais aqui.
+// - Migrations: prisma.config.ts usa DIRECT_URL (conexão direta, porta 5432).
+// - Site e coletores: PrismaClient com @prisma/adapter-pg usando DATABASE_URL
+//   (pooler do Supabase, porta 6543).
+datasource db {
+  provider = "postgresql"
+}
+
+// ============================================================
+// ENUMS
+// ============================================================
+
+enum UserRole {
+  admin
+  editor
+}
+
+enum AccessType {
+  api
+  scraping
+  file_download
+}
+
+enum RunStatus {
+  running
+  success
+  failed
+  suspicious
+}
+
+enum ChangeType {
+  created
+  updated
+  removed_from_source
+}
+
+enum AgencyKind {
+  prefeitura
+  camara
+  autarquia
+  fundacao
+}
+
+enum ContractStatus {
+  active
+  finished
+  cancelled
+  suspended
+}
+
+enum FiscalReportType {
+  rreo
+  rgf
+  dca
+}
+
+enum FiscalCategory {
+  revenue
+  expense
+  personnel
+  debt
+  other
+}
+
+enum ExpenseStage {
+  budgeted
+  committed
+  liquidated
+  paid
+  not_applicable
+}
+
+enum EmploymentBond {
+  efetivo
+  comissionado
+  contratado
+  eletivo
+  estagiario
+  aposentado
+  pensionista
+  outro
+}
+
+enum GazetteActType {
+  decree
+  ordinance
+  appointment
+  dismissal
+  contract_extract
+  bid_notice
+  law
+  other
+}
+
+enum BillStatus {
+  filed
+  in_committee
+  approved
+  rejected
+  withdrawn
+  sanctioned
+  vetoed
+}
+
+enum HighlightStatus {
+  draft
+  published
+  archived
+}
+
+// Selo de confiança exibido ao lado de cada número
+enum ConfidenceLevel {
+  automatic               // veio de API ou de planilha/CSV
+  extracted_from_document // extraído de PDF com texto
+  manually_verified       // digitado ou corrigido por uma pessoa olhando o documento
+}
+
+enum ManualEntryStatus {
+  draft          // digitado, ainda não enviado
+  pending_review // aguardando a segunda conferência
+  approved       // conferido por outra pessoa e publicado
+  rejected       // recusado na conferência
+}
+
+// ============================================================
+// MUNICIPALITY — cada cidade atendida + cidades de comparação
+// ============================================================
+
+model Municipality {
+  id         String  @id @default(cuid())
+  ibgeCode   String  @unique @map("ibge_code") // Barra Mansa: 3300407 (confirmar na Fase 0)
+  slug       String  @unique // "barra-mansa" → endereços /barra-mansa/...
+  name       String
+  state      String  @default("RJ")
+  isActive   Boolean @default(false) @map("is_active") // true = cidade com portal próprio; false = só comparação
+  config     Json? // parâmetros da cidade: CNPJs, URLs do portal municipal, código SAPL...
+
+  agencies         Agency[]
+  fiscalEntries    FiscalEntry[]
+  federalTransfers FederalTransfer[]
+  gazetteEditions  GazetteEdition[]
+  councilors       Councilor[]
+  bills            Bill[]
+  highlights       Highlight[]
+  dataSources      DataSource[]
+  documents        SourceDocument[]
+  manualEntries    ManualEntry[]
+  values           IndicatorValue[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("municipalities")
+}
+
+// ============================================================
+// USER — admins e editores do painel (cidadão não tem conta)
+// ============================================================
+
+model User {
+  id         String      @id @default(cuid())
+  authId     String      @unique @map("auth_id") // id do Supabase Auth
+  email      String      @unique
+  name       String
+  role       UserRole    @default(editor)
+  isActive   Boolean     @default(true) @map("is_active")
+  highlights Highlight[]
+
+  manualEntriesCreated  ManualEntry[] @relation("ManualEntryCreatedBy")
+  manualEntriesReviewed ManualEntry[] @relation("ManualEntryReviewedBy")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("users")
+}
+
+// ============================================================
+// DATA SOURCE — cada fonte oficial coletada
+// municipalityId vazio = fonte nacional usada por todas as cidades
+// ============================================================
+
+model DataSource {
+  id             String           @id @default(cuid())
+  slug           String           @unique // pncp, siconfi, ibge, transparencia_federal, bm_portal_municipal...
+  name           String
+  baseUrl        String           @map("base_url")
+  accessType     AccessType       @map("access_type")
+  schedule       String // expressão cron
+  isActive       Boolean          @default(true) @map("is_active")
+  config         Json?
+  lastSuccessAt  DateTime?        @map("last_success_at")
+  municipalityId String?          @map("municipality_id")
+  municipality   Municipality?    @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
+  runs           CollectionRun[]
+  documents      SourceDocument[]
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  @@map("data_sources")
+}
+
+// ============================================================
+// COLLECTION RUN — cada execução de um coletor
+// ============================================================
+
+model CollectionRun {
+  id            String           @id @default(cuid())
+  sourceId      String           @map("source_id")
+  source        DataSource       @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+  status        RunStatus        @default(running)
+  trigger       String           @default("cron") // cron | manual
+  startedAt     DateTime         @default(now()) @map("started_at")
+  finishedAt    DateTime?        @map("finished_at")
+  itemsFetched  Int              @default(0) @map("items_fetched")
+  itemsUpserted Int              @default(0) @map("items_upserted")
+  itemsChanged  Int              @default(0) @map("items_changed")
+  errorMessage  String?          @map("error_message")
+  snapshots     RawSnapshot[]
+  changes       ChangeLog[]
+  documents     SourceDocument[]
+
+  @@index([sourceId, startedAt])
+  @@map("collection_runs")
+}
+
+// ============================================================
+// RAW SNAPSHOT — resposta bruta imutável de cada coleta (nunca apagada)
+// ============================================================
+
+model RawSnapshot {
+  id          String        @id @default(cuid())
+  runId       String        @map("run_id")
+  run         CollectionRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  externalId  String?       @map("external_id")
+  url         String
+  contentType String        @map("content_type") // json | csv | pdf | html
+  payload     Json?
+  storagePath String?       @map("storage_path") // respostas grandes vão para o Storage
+  sha256      String
+  collectedAt DateTime      @default(now()) @map("collected_at")
+
+  @@index([runId])
+  @@index([externalId])
+  @@map("raw_snapshots")
+}
+
+// ============================================================
+// SOURCE DOCUMENT — cópia guardada do documento oficial
+// Uma linha por versão. Se o arquivo mudar na fonte, entra uma nova
+// linha apontando para a anterior; a antiga nunca é apagada.
+// ============================================================
+
+model SourceDocument {
+  id             String        @id @default(cuid())
+  municipalityId String?       @map("municipality_id")
+  municipality   Municipality? @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
+  sourceId       String?       @map("source_id")
+  source         DataSource?   @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  runId          String?       @map("run_id") // vazio = anexado manualmente no /admin
+  run            CollectionRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+
+  title       String
+  officialUrl String   @map("official_url") // link para o site oficial (sempre exibido)
+  storagePath String   @unique @map("storage_path") // fonte/ano/tipo/numero_data.pdf no bucket
+  mimeType    String   @map("mime_type")
+  sizeBytes   Int      @map("size_bytes")
+  sha256      String
+  isPublic    Boolean  @default(true) @map("is_public") // false = não exibir o download (ex.: folha)
+  collectedAt DateTime @map("collected_at")
+
+  previousVersionId String?          @unique @map("previous_version_id")
+  previousVersion   SourceDocument?  @relation("DocumentVersions", fields: [previousVersionId], references: [id], onDelete: Restrict)
+  nextVersion       SourceDocument?  @relation("DocumentVersions")
+
+  procurements        Procurement[]
+  contracts           Contract[]
+  contractAmendments  ContractAmendment[]
+  fiscalEntries       FiscalEntry[]
+  federalTransfers    FederalTransfer[]
+  payrollEntries      PayrollEntry[]
+  gazetteEditions     GazetteEdition[]
+  bills               Bill[]
+  councilExpenses     CouncilExpense[]
+  indicatorValues     IndicatorValue[]
+  manualEntries       ManualEntry[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([sha256])
+  @@index([officialUrl])
+  @@map("source_documents")
+}
+
+// ============================================================
+// MANUAL ENTRY — dado digitado no /admin (PDF escaneado, tabela torta)
+// Regras: documento oficial obrigatório; quem confere não pode ser
+// quem digitou (validar no servidor); só vai para a tabela de destino
+// depois de approved, com confidence = manually_verified.
+// ============================================================
+
+model ManualEntry {
+  id             String            @id @default(cuid())
+  municipalityId String            @map("municipality_id")
+  municipality   Municipality      @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  documentId     String            @map("document_id") // obrigatório
+  document       SourceDocument    @relation(fields: [documentId], references: [id], onDelete: Restrict)
+  targetEntity   String            @map("target_entity") // ex.: fiscal_entries
+  targetId       String?           @map("target_id") // preenchido ao publicar (ou ao corrigir um dado existente)
+  payload        Json // valores digitados
+  note           String?
+  status         ManualEntryStatus @default(draft)
+  createdById    String            @map("created_by_id")
+  createdBy      User              @relation("ManualEntryCreatedBy", fields: [createdById], references: [id], onDelete: Restrict)
+  reviewedById   String?           @map("reviewed_by_id")
+  reviewedBy     User?             @relation("ManualEntryReviewedBy", fields: [reviewedById], references: [id], onDelete: Restrict)
+  reviewedAt     DateTime?         @map("reviewed_at")
+  reviewNote     String?           @map("review_note")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@index([targetEntity, targetId])
+  @@map("manual_entries")
+}
+
+// ============================================================
+// CHANGE LOG — mudanças detectadas entre coletas
+// ============================================================
+
+model ChangeLog {
+  id         String        @id @default(cuid())
+  runId      String        @map("run_id")
+  run        CollectionRun @relation(fields: [runId], references: [id], onDelete: Restrict)
+  entity     String
+  entityId   String        @map("entity_id")
+  changeType ChangeType    @map("change_type")
+  before     Json?
+  after      Json?
+  detectedAt DateTime      @default(now()) @map("detected_at")
+
+  @@index([entity, entityId])
+  @@index([detectedAt])
+  @@map("change_logs")
+}
+
+// ============================================================
+// AGENCY — órgãos (Prefeitura, Câmara, autarquias) de cada município
+// ============================================================
+
+model Agency {
+  id             String        @id @default(cuid())
+  municipalityId String        @map("municipality_id")
+  municipality   Municipality  @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  name           String
+  kind           AgencyKind
+  cnpj           String        @unique
+  contracts      Contract[]
+  procurements   Procurement[]
+  employees      Employee[]
+  fiscalEntries  FiscalEntry[]
+  createdAt      DateTime      @default(now()) @map("created_at")
+  updatedAt      DateTime      @updatedAt @map("updated_at")
+
+  @@index([municipalityId])
+  @@map("agencies")
+}
+
+// ============================================================
+// SUPPLIER — fornecedores (globais: o mesmo CNPJ pode atender várias cidades)
+// ============================================================
+
+model Supplier {
+  id        String     @id @default(cuid())
+  document  String     @unique // CNPJ completo ou CPF mascarado como na fonte
+  isCompany Boolean    @default(true) @map("is_company")
+  name      String
+  contracts Contract[]
+  createdAt DateTime   @default(now()) @map("created_at")
+  updatedAt DateTime   @updatedAt @map("updated_at")
+
+  @@index([name])
+  @@map("suppliers")
+}
+
+// ============================================================
+// PROCUREMENT — licitações / contratações (PNCP)
+// ============================================================
+
+model Procurement {
+  id             String          @id @default(cuid())
+  pncpId         String          @unique @map("pncp_id")
+  agencyId       String          @map("agency_id")
+  agency         Agency          @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  number         String
+  modality       String
+  object         String
+  estimatedValue Decimal?        @map("estimated_value") @db.Decimal(14, 2)
+  status         String
+  publishedAt    DateTime?       @map("published_at") @db.Date
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  contracts      Contract[]
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@index([agencyId, publishedAt])
+  @@map("procurements")
+}
+
+// ============================================================
+// CONTRACT — contratos firmados
+// ============================================================
+
+model Contract {
+  id            String              @id @default(cuid())
+  pncpId        String              @unique @map("pncp_id")
+  agencyId      String              @map("agency_id")
+  agency        Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  supplierId    String              @map("supplier_id")
+  supplier      Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  procurementId String?             @map("procurement_id")
+  procurement   Procurement?        @relation(fields: [procurementId], references: [id], onDelete: SetNull)
+  number        String
+  object        String // + tsvector via migration SQL
+  modality      String?
+  isPriceRegistry Boolean           @default(false) @map("is_price_registry") // ata de registro de preços: selo "teto, não é gasto"
+  initialValue  Decimal             @map("initial_value") @db.Decimal(14, 2)
+  currentValue  Decimal             @map("current_value") @db.Decimal(14, 2)
+  signedAt      DateTime?           @map("signed_at") @db.Date
+  startsAt      DateTime?           @map("starts_at") @db.Date
+  endsAt        DateTime?           @map("ends_at") @db.Date
+  status        ContractStatus      @default(active)
+  sourceUrl     String              @map("source_url")
+  collectedAt   DateTime            @map("collected_at")
+  recordHash    String              @map("record_hash")
+  confidence    ConfidenceLevel     @default(automatic)
+  documentId    String?             @map("document_id")
+  document      SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  amendments    ContractAmendment[]
+  createdAt     DateTime            @default(now()) @map("created_at")
+  updatedAt     DateTime            @updatedAt @map("updated_at")
+
+  @@index([agencyId, signedAt])
+  @@index([supplierId])
+  @@index([status])
+  @@map("contracts")
+}
+
+// ============================================================
+// CONTRACT AMENDMENT — termos aditivos
+// ============================================================
+
+model ContractAmendment {
+  id          String          @id @default(cuid())
+  contractId  String          @map("contract_id")
+  contract    Contract        @relation(fields: [contractId], references: [id], onDelete: Cascade)
+  number      String
+  description String?
+  valueDelta  Decimal?        @map("value_delta") @db.Decimal(14, 2)
+  newEndsAt   DateTime?       @map("new_ends_at") @db.Date
+  signedAt    DateTime?       @map("signed_at") @db.Date
+  sourceUrl   String          @map("source_url")
+  confidence  ConfidenceLevel @default(automatic)
+  documentId  String?         @map("document_id")
+  document    SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt   DateTime        @default(now()) @map("created_at")
+
+  @@unique([contractId, number])
+  @@map("contract_amendments")
+}
+
+// ============================================================
+// FISCAL ENTRY — lançamentos do SICONFI (RREO, RGF, DCA)
+// ============================================================
+
+model FiscalEntry {
+  id             String           @id @default(cuid())
+  municipalityId String           @map("municipality_id")
+  municipality   Municipality     @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  agencyId       String?          @map("agency_id")
+  agency         Agency?          @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  year           Int
+  period         Int // bimestre (RREO) ou quadrimestre (RGF); 0 = anual (DCA)
+  reportType     FiscalReportType @map("report_type")
+  annex          String
+  accountCode    String           @map("account_code")
+  accountName    String           @map("account_name")
+  category       FiscalCategory
+  function       String?
+  stage          ExpenseStage     @default(not_applicable)
+  amount         Decimal          @db.Decimal(14, 2)
+  sourceUrl      String           @map("source_url")
+  collectedAt    DateTime         @map("collected_at")
+  confidence     ConfidenceLevel  @default(automatic)
+  documentId     String?          @map("document_id")
+  document       SourceDocument?  @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  @@unique([municipalityId, year, period, reportType, annex, accountCode, stage])
+  @@index([municipalityId, year, category])
+  @@map("fiscal_entries")
+}
+
+// ============================================================
+// FEDERAL TRANSFER — repasses da União ao município
+// ============================================================
+
+model FederalTransfer {
+  id             String          @id @default(cuid())
+  municipalityId String          @map("municipality_id")
+  municipality   Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  externalId     String          @unique @map("external_id")
+  kind           String
+  program        String
+  originAgency   String          @map("origin_agency")
+  amount         Decimal         @db.Decimal(14, 2)
+  referenceAt    DateTime        @map("reference_at") @db.Date
+  situation      String?
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@index([municipalityId, referenceAt])
+  @@map("federal_transfers")
+}
+
+// ============================================================
+// EMPLOYEE — servidores (somente o que o órgão publica; LGPD)
+// Município vem pelo órgão (agency.municipalityId)
+// ============================================================
+
+model Employee {
+  id         String         @id @default(cuid())
+  agencyId   String         @map("agency_id")
+  agency     Agency         @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  externalId String?        @map("external_id")
+  name       String
+  maskedDoc  String         @default("") @map("masked_doc")
+  role       String
+  department String
+  bond       EmploymentBond
+  payroll    PayrollEntry[]
+  createdAt  DateTime       @default(now()) @map("created_at")
+  updatedAt  DateTime       @updatedAt @map("updated_at")
+
+  @@unique([agencyId, name, maskedDoc])
+  @@index([name])
+  @@map("employees")
+}
+
+// ============================================================
+// PAYROLL ENTRY — remuneração mensal por servidor
+// ============================================================
+
+model PayrollEntry {
+  id             String          @id @default(cuid())
+  employeeId     String          @map("employee_id")
+  employee       Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  referenceMonth DateTime        @map("reference_month") @db.Date
+  role           String
+  department     String
+  grossPay       Decimal         @map("gross_pay") @db.Decimal(14, 2)
+  deductions     Decimal         @db.Decimal(14, 2)
+  netPay         Decimal         @map("net_pay") @db.Decimal(14, 2)
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@unique([employeeId, referenceMonth])
+  @@index([referenceMonth])
+  @@map("payroll_entries")
+}
+
+// ============================================================
+// GAZETTE EDITION — edições do Diário/Boletim Oficial
+// ============================================================
+
+model GazetteEdition {
+  id             String          @id @default(cuid())
+  municipalityId String          @map("municipality_id")
+  municipality   Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  editionNumber  String          @map("edition_number")
+  isExtra        Boolean         @default(false) @map("is_extra")
+  publishedAt    DateTime        @map("published_at") @db.Date
+  pdfUrl         String          @map("pdf_url")
+  pageCount      Int?            @map("page_count")
+  fullText       String?         @map("full_text")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(extracted_from_document)
+  documentId     String?         @map("document_id") // a cópia do PDF fica em SourceDocument
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  acts           GazetteAct[]
+  createdAt      DateTime        @default(now()) @map("created_at")
+
+  @@unique([municipalityId, editionNumber, publishedAt])
+  @@index([municipalityId, publishedAt])
+  @@map("gazette_editions")
+}
+
+// ============================================================
+// GAZETTE ACT — atos extraídos de cada edição
+// ============================================================
+
+model GazetteAct {
+  id        String         @id @default(cuid())
+  editionId String         @map("edition_id")
+  edition   GazetteEdition @relation(fields: [editionId], references: [id], onDelete: Cascade)
+  actType   GazetteActType @map("act_type")
+  title     String
+  text      String // + tsvector (portuguese) via migration SQL
+  page      Int?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  @@index([editionId])
+  @@index([actType])
+  @@map("gazette_acts")
+}
+
+// ============================================================
+// COUNCILOR — vereadores
+// ============================================================
+
+model Councilor {
+  id             String           @id @default(cuid())
+  municipalityId String           @map("municipality_id")
+  municipality   Municipality     @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  name           String
+  party          String
+  termStart      Int              @map("term_start")
+  termEnd        Int              @map("term_end")
+  photoUrl       String?          @map("photo_url")
+  isActive       Boolean          @default(true) @map("is_active")
+  sourceUrl      String           @map("source_url")
+  bills          Bill[]
+  expenses       CouncilExpense[]
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+
+  @@unique([municipalityId, name, termStart])
+  @@map("councilors")
+}
+
+// ============================================================
+// BILL — projetos de lei e proposições da Câmara
+// ============================================================
+
+model Bill {
+  id             String          @id @default(cuid())
+  municipalityId String          @map("municipality_id")
+  municipality   Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  number         String
+  year           Int
+  kind           String
+  authorId       String?         @map("author_id")
+  author         Councilor?      @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  authorName     String          @map("author_name")
+  summary        String
+  status         BillStatus      @default(filed)
+  filedAt        DateTime?       @map("filed_at") @db.Date
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@unique([municipalityId, kind, number, year])
+  @@map("bills")
+}
+
+// ============================================================
+// COUNCIL EXPENSE — gastos/verbas dos vereadores
+// ============================================================
+
+model CouncilExpense {
+  id             String          @id @default(cuid())
+  councilorId    String          @map("councilor_id")
+  councilor      Councilor       @relation(fields: [councilorId], references: [id], onDelete: Cascade)
+  referenceMonth DateTime        @map("reference_month") @db.Date
+  category       String
+  description    String?
+  amount         Decimal         @db.Decimal(14, 2)
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@index([councilorId, referenceMonth])
+  @@map("council_expenses")
+}
+
+// ============================================================
+// INDICATOR — definição de indicadores (IBGE, INEP, DATASUS...)
+// ============================================================
+
+model Indicator {
+  id          String           @id @default(cuid())
+  slug        String           @unique
+  name        String
+  theme       String
+  unit        String
+  description String
+  sourceSlug  String           @map("source_slug")
+  values      IndicatorValue[]
+
+  @@map("indicators")
+}
+
+// ============================================================
+// INDICATOR VALUE — série histórica por município
+// ============================================================
+
+model IndicatorValue {
+  id             String          @id @default(cuid())
+  indicatorId    String          @map("indicator_id")
+  indicator      Indicator       @relation(fields: [indicatorId], references: [id], onDelete: Cascade)
+  municipalityId String          @map("municipality_id")
+  municipality   Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Cascade)
+  year           Int
+  value          Decimal         @db.Decimal(18, 4)
+  sourceUrl      String          @map("source_url")
+  collectedAt    DateTime        @map("collected_at")
+  confidence     ConfidenceLevel @default(automatic)
+  documentId     String?         @map("document_id")
+  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+
+  @@unique([indicatorId, municipalityId, year])
+  @@map("indicator_values")
+}
+
+// ============================================================
+// HIGHLIGHT — textos explicativos publicados na home de cada cidade
+// ============================================================
+
+model Highlight {
+  id             String          @id @default(cuid())
+  municipalityId String?         @map("municipality_id") // vazio = destaque geral do Portal
+  municipality   Municipality?   @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
+  slug           String          @unique
+  title          String
+  body           String
+  dataRefs       Json?           @map("data_refs")
+  status         HighlightStatus @default(draft)
+  authorId       String?         @map("author_id")
+  author         User?           @relation(fields: [authorId], references: [id], onDelete: SetNull)
+  publishedAt    DateTime?       @map("published_at")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+
+  @@index([status, publishedAt])
+  @@map("highlights")
+}
