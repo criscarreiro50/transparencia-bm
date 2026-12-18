@@ -1,0 +1,138 @@
+# Backup semanal do banco (Supabase), criptografado com "age".
+#
+# - O repositório é público: só o arquivo CRIPTOGRAFADO sai do runner.
+# - A chave abaixo (AGE_RECIPIENT) é a chave PÚBLICA: serve só para fechar o
+#   arquivo. Para abrir é preciso a chave privada, que não está no GitHub.
+# - Como restaurar: veja o BACKUP.md na raiz do repositório.
+name: Backup do banco
+
+on:
+  schedule:
+    # Domingo, 06:30 UTC = 03:30 no horário de Brasília.
+    - cron: "30 6 * * 0"
+  workflow_dispatch:
+
+# O job não precisa de nenhuma permissão sobre o repositório.
+permissions: {}
+
+concurrency:
+  group: backup-banco
+  cancel-in-progress: false
+
+env:
+  AGE_VERSION: "1.4.0"
+  AGE_SHA256: "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd"
+  AGE_RECIPIENT: "age1jdgvvzy5v7e6em0ahmaza7kn9k5mn00f0qtcdkqvhacxjwpsdenqnlymnc"
+  PG_BIN: "/usr/lib/postgresql/17/bin"
+  # Abaixo disso o dump é considerado vazio ou quebrado.
+  MIN_DUMP_BYTES: "20000"
+  # Tabelas do schema public que precisam estar no dump (25 + _prisma_migrations).
+  MIN_PUBLIC_TABLES: "26"
+
+jobs:
+  backup:
+    name: pg_dump + age
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    steps:
+      - name: Instalar o cliente do PostgreSQL 17
+        run: |
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -sS --fail -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          printf '%s\n' \
+            "Types: deb" \
+            "URIs: https://apt.postgresql.org/pub/repos/apt" \
+            "Suites: ${VERSION_CODENAME}-pgdg" \
+            "Architectures: amd64" \
+            "Components: main" \
+            "Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.sources > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-17
+          "$PG_BIN/pg_dump" --version
+          "$PG_BIN/pg_dump" --version | grep -q "PostgreSQL) 17\."
+
+      - name: Instalar o age
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSL --fail -o age.tar.gz \
+            "https://github.com/FiloSottile/age/releases/download/v${AGE_VERSION}/age-v${AGE_VERSION}-linux-amd64.tar.gz"
+          echo "${AGE_SHA256}  age.tar.gz" | sha256sum --check --strict -
+          tar -xzf age.tar.gz
+          "$RUNNER_TEMP/age/age" --version
+
+      - name: Gerar o dump
+        env:
+          DIRECT_URL: ${{ secrets.DIRECT_URL }}
+        run: |
+          if [ -z "${DIRECT_URL:-}" ]; then
+            echo "::error::O secret DIRECT_URL não está cadastrado no repositório."
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/aberto" "$RUNNER_TEMP/saida"
+          "$PG_BIN/pg_dump" --format=custom --compress=9 --no-password \
+            --file="$RUNNER_TEMP/aberto/banco.dump" --dbname="$DIRECT_URL"
+
+      - name: Conferir o dump
+        run: |
+          DUMP="$RUNNER_TEMP/aberto/banco.dump"
+          BYTES=$(stat -c %s "$DUMP")
+          echo "Tamanho do dump: ${BYTES} bytes"
+          if [ "$BYTES" -lt "$MIN_DUMP_BYTES" ]; then
+            echo "::error::Dump pequeno demais (${BYTES} bytes; mínimo ${MIN_DUMP_BYTES})."
+            exit 1
+          fi
+          "$PG_BIN/pg_restore" --list "$DUMP" > "$RUNNER_TEMP/aberto/lista.txt"
+          TABELAS=$(grep -c " TABLE DATA public " "$RUNNER_TEMP/aberto/lista.txt" || true)
+          echo "Tabelas do schema public com dados no dump: ${TABELAS}"
+          if [ "$TABELAS" -lt "$MIN_PUBLIC_TABLES" ]; then
+            echo "::error::O dump tem ${TABELAS} tabelas do public; esperado pelo menos ${MIN_PUBLIC_TABLES}."
+            exit 1
+          fi
+          for T in municipalities data_sources collection_runs raw_snapshots _prisma_migrations; do
+            if ! grep -q " TABLE DATA public ${T} " "$RUNNER_TEMP/aberto/lista.txt"; then
+              echo "::error::A tabela ${T} não está no dump."
+              exit 1
+            fi
+          done
+          {
+            echo "### Backup do banco"
+            echo "- Tamanho do dump (antes de criptografar): ${BYTES} bytes"
+            echo "- Tabelas do schema public: ${TABELAS}"
+            echo "- Itens no dump: $(grep -vc '^;' "$RUNNER_TEMP/aberto/lista.txt")"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Criptografar e apagar o dump aberto
+        run: |
+          NOME="odinheiroenosso-$(date -u +%Y%m%d-%H%M%S).dump.age"
+          "$RUNNER_TEMP/age/age" --encrypt --recipient "$AGE_RECIPIENT" \
+            --output "$RUNNER_TEMP/saida/$NOME" "$RUNNER_TEMP/aberto/banco.dump"
+          rm -rf "$RUNNER_TEMP/aberto"
+          # Confere que o arquivo é mesmo do formato age e que nada aberto sobrou.
+          head -c 22 "$RUNNER_TEMP/saida/$NOME" | grep -q "^age-encryption.org/v1"
+          if [ -e "$RUNNER_TEMP/aberto" ] || [ "$(find "$RUNNER_TEMP/saida" -type f | wc -l)" -ne 1 ]; then
+            echo "::error::A pasta de saída deveria ter só o arquivo criptografado."
+            exit 1
+          fi
+          echo "- Arquivo criptografado: ${NOME} ($(stat -c %s "$RUNNER_TEMP/saida/$NOME") bytes)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- sha256: $(sha256sum "$RUNNER_TEMP/saida/$NOME" | cut -d' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Guardar o arquivo criptografado
+        # actions/upload-artifact v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backup-banco-${{ github.run_id }}
+          path: ${{ runner.temp }}/saida/*.dump.age
+          retention-days: 90
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Limpar o runner
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/aberto" "$RUNNER_TEMP/saida"

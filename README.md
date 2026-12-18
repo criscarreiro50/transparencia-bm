@@ -20,3 +20,7 @@ Next.js (App Router, TypeScript), Tailwind CSS, Prisma 7 e PostgreSQL no Supabas
 ## Banco de dados
 
 O desenho do banco fica em `prisma/schema.prisma`.
+
+## Backup
+
+O banco é copiado toda semana pelo GitHub Actions, com criptografia. O passo a passo para restaurar está em [BACKUP.md](BACKUP.md).
