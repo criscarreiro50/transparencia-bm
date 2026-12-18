@@ -46,3 +46,7 @@ docs/
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# documentos baixados à mão e material de pesquisa (ficam só no computador)
+entrada/
+.fase0/
