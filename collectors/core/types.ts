@@ -2,6 +2,7 @@
 // Fluxo (PRD, fluxo 3): fetch (baixa) -> guarda a resposta bruta ->
 // confere se veio vazio -> normalize (grava nas tabelas).
 import type { DataSource } from "@prisma/client";
+import type { Db } from "./db";
 import type { HttpClient } from "./http";
 
 // Uma resposta bruta da fonte (uma requisição = um item).
@@ -37,6 +38,8 @@ export type CollectOptions = {
 export type CollectorContext = {
   source: DataSource;
   runId: string;
+  // Conexão do banco. Coletor nenhum usa o cliente global: sempre ctx.db.
+  db: Db;
   http: HttpClient;
   options: CollectOptions;
   log: (message: string) => void;

@@ -2,7 +2,8 @@
 // cria o CollectionRun, baixa, guarda a resposta bruta, confere se veio
 // vazio, normaliza e fecha a execução.
 import { prisma } from "../../lib/prisma";
-import { createEmptyHttpClient, createHttpClient } from "./http";
+import type { Db } from "./db";
+import { createEmptyHttpClient, createHttpClient, type HttpClient } from "./http";
 import { errorMessage, log } from "./log";
 import { saveSnapshot } from "./snapshot";
 import type { CollectOptions, Collector, CollectorContext } from "./types";
@@ -22,21 +23,29 @@ export type RunSummary = {
 // conta como "coleta anterior" nem para os alertas de fonte quebrada.
 export const TEST_TRIGGER = "test";
 
+// Só para os testes (collectors/testes/provas.ts): trocar o banco por uma
+// transação que será desfeita, e a fonte por respostas preparadas.
+export type RunOverrides = { db?: Db; http?: HttpClient; trigger?: string };
+
 export async function runCollector(
   collector: Collector,
   options: CollectOptions,
+  overrides: RunOverrides = {},
 ): Promise<RunSummary> {
-  const source = await prisma.dataSource.findUnique({ where: { slug: collector.sourceSlug } });
+  const db: Db = overrides.db ?? prisma;
+  const source = await db.dataSource.findUnique({ where: { slug: collector.sourceSlug } });
   if (!source) throw new Error(`Fonte "${collector.sourceSlug}" não está cadastrada (rode o seed).`);
 
-  const trigger = options.simulateEmpty ? TEST_TRIGGER : "manual";
-  const run = await prisma.collectionRun.create({ data: { sourceId: source.id, trigger } });
+  const trigger = overrides.trigger ?? (options.simulateEmpty ? TEST_TRIGGER : "manual");
+  const run = await db.collectionRun.create({ data: { sourceId: source.id, trigger } });
   log(`Execução ${run.id} iniciada: fonte "${source.slug}", intervalo mínimo ${source.minIntervalSeconds} s.`);
 
-  const http = options.simulateEmpty
-    ? createEmptyHttpClient()
-    : createHttpClient(source.minIntervalSeconds, log);
-  const ctx: CollectorContext = { source, runId: run.id, http, options, log };
+  const http =
+    overrides.http ??
+    (options.simulateEmpty
+      ? createEmptyHttpClient()
+      : createHttpClient(source.minIntervalSeconds, log));
+  const ctx: CollectorContext = { source, runId: run.id, db, http, options, log };
 
   const summary: RunSummary = {
     runId: run.id,
@@ -59,14 +68,14 @@ export async function runCollector(
     // 2. Guarda a resposta bruta (rodada de teste não guarda: a resposta é falsa).
     if (!options.simulateEmpty) {
       for (const item of raw) {
-        const outcome = await saveSnapshot(run.id, source.slug, item);
+        const outcome = await saveSnapshot(db, run.id, source.slug, item);
         if (outcome !== "unchanged") summary.snapshotsSaved++;
       }
       log(`Respostas brutas novas guardadas: ${summary.snapshotsSaved} (as idênticas à última não se repetem).`);
     }
 
     // 3. Veio vazio onde antes vinha dado? Não grava nada.
-    const previous = await prisma.collectionRun.findFirst({
+    const previous = await db.collectionRun.findFirst({
       where: { sourceId: source.id, status: "success", trigger: { not: TEST_TRIGGER } },
       orderBy: { startedAt: "desc" },
       select: { itemsFetched: true },
@@ -98,7 +107,7 @@ export async function runCollector(
 
   // 5. Fecha a execução.
   const finishedAt = new Date();
-  await prisma.collectionRun.update({
+  await db.collectionRun.update({
     where: { id: run.id },
     data: {
       status: summary.status,
@@ -110,7 +119,7 @@ export async function runCollector(
     },
   });
   if (summary.status === "success") {
-    await prisma.dataSource.update({
+    await db.dataSource.update({
       where: { id: source.id },
       data: { lastSuccessAt: finishedAt },
     });

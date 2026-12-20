@@ -5,7 +5,7 @@
 // - Resposta idêntica à última do mesmo pedido (mesmo SHA-256) não é
 //   guardada de novo.
 import { createHash } from "node:crypto";
-import { prisma } from "../../lib/prisma";
+import type { Db } from "./db";
 import { uploadObject } from "./storage";
 import type { RawItem } from "./types";
 
@@ -25,13 +25,14 @@ export function sha256(body: Buffer | string): string {
 export type SnapshotOutcome = "saved" | "saved_in_storage" | "unchanged";
 
 export async function saveSnapshot(
+  db: Db,
   runId: string,
   sourceSlug: string,
   item: RawItem,
 ): Promise<SnapshotOutcome> {
   const hash = sha256(item.body);
 
-  const last = await prisma.rawSnapshot.findFirst({
+  const last = await db.rawSnapshot.findFirst({
     where: { externalId: item.externalId },
     orderBy: { collectedAt: "desc" },
     select: { sha256: true },
@@ -48,13 +49,13 @@ export async function saveSnapshot(
   };
 
   if (item.body.length <= MAX_INLINE_BYTES && item.contentType === "json") {
-    await prisma.rawSnapshot.create({
+    await db.rawSnapshot.create({
       data: { ...base, payload: JSON.parse(item.body.toString("utf8")) },
     });
     return "saved";
   }
   if (item.body.length <= MAX_INLINE_BYTES && item.contentType !== "pdf") {
-    await prisma.rawSnapshot.create({
+    await db.rawSnapshot.create({
       data: { ...base, payload: { text: item.body.toString("utf8") } },
     });
     return "saved";
@@ -64,6 +65,6 @@ export async function saveSnapshot(
   const day = item.fetchedAt.toISOString().slice(0, 10);
   const storagePath = `snapshots/${sourceSlug}/${day}/${hash}.${item.contentType}`;
   await uploadObject("documentos-restritos", storagePath, item.body, MIME[item.contentType]);
-  await prisma.rawSnapshot.create({ data: { ...base, storagePath } });
+  await db.rawSnapshot.create({ data: { ...base, storagePath } });
   return "saved_in_storage";
 }

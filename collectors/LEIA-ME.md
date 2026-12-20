@@ -6,11 +6,12 @@ Programas que buscam os dados nas fontes oficiais e gravam no banco.
 
 ```
 pnpm collect --source=siconfi
+pnpm collect --source=ibge
 ```
 
 | Opção | O que faz |
 |---|---|
-| `--source=<fonte>` | Qual fonte coletar. Hoje só `siconfi` |
+| `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi` e `ibge` |
 | `--forcar` | Baixa tudo de novo, mesmo que a fonte não indique novidade |
 | `--simular-vazio` | Só para teste: usa respostas vazias, sem acessar a fonte |
 
@@ -53,6 +54,33 @@ Rodadas de teste (`--simular-vazio`) ficam no histórico com
 
 Nenhum segredo aparece em log: toda mensagem passa pelo filtro de
 `core/log.ts`.
+
+Coletor nenhum usa o cliente global do banco: usa sempre `ctx.db`, a
+conexão que o motor entrega. É isso que permite rodar uma coleta inteira
+dentro de uma transação e desfazer tudo no fim, como fazem as provas.
+
+**Ao primeiro bloqueio, pare naquela fonte.** Resposta 403 ou tela de
+verificação antirrobô não se tenta de novo, nem em outra página do mesmo
+site. Registre e avise.
+
+## Provas (`testes/provas.ts`)
+
+```
+pnpm collect:provas
+```
+
+Confere o motor sem gravar nada e sem acessar nenhuma fonte real. Cada
+prova que mexe no banco roda numa transação desfeita no fim, e as
+respostas das fontes são as já guardadas em `raw_snapshots`. Precisa de
+uma carga já feita do IBGE e do SICONFI.
+
+| Prova | O que confere |
+|---|---|
+| 1 | Novas tentativas: fonte que falha 2 vezes e responde; fonte sempre fora do ar (desiste depois de 2, 4 e 8 s); erro 404 não é repetido |
+| 2 e 3 | Valor que muda gera `change_logs` com o antes e o depois (IBGE e SICONFI) |
+| 4 | Uma parte vazia no meio de uma coleta boa: a rodada fica "suspicious", a parte vazia não é tocada e o resto é gravado |
+
+Rode depois de mexer no motor ou em um coletor.
 
 ## SICONFI (`siconfi.ts`)
 
@@ -154,3 +182,67 @@ levar à página pública "Consultar Declaração"
 (`data_sources.config.publicUrl`), dizendo ao lado o que escolher: ano,
 período, ente e anexo. O `source_url` de cada linha serve como segundo
 link, "dados desta consulta", em formato técnico.
+
+## IBGE (`ibge.ts`)
+
+Fonte: APIs do IBGE em `https://servicodados.ibge.gov.br/api/`, sem
+chave. São duas, as duas documentadas:
+
+- agregados (v3): https://servicodados.ibge.gov.br/api/docs/agregados
+- pesquisas (v1): https://servicodados.ibge.gov.br/api/docs/pesquisas
+  (endpoint `/api/v1/pesquisas/{pesquisa}/indicadores/{posicao}`)
+
+### O que é coletado
+
+Todas as cidades do banco (a ativa e as de comparação). São 4 consultas
+por rodada; cada uma traz todas as cidades de uma vez.
+
+| Indicador (`slug`) | Unidade | De onde sai | Anos (em 20/12/2026) |
+|---|---|---|---|
+| `populacao_estimada` | pessoas | agregado 6579, variável 9324 | 2001 a 2026, menos 2007, 2010, 2022 e 2023 |
+| `populacao_censo` | pessoas | agregado 4714, variável 93 | 2022 |
+| `area_territorial` | km² | agregado 4714, variável 6318 | 2022 |
+| `densidade_demografica` | hab/km² | agregado 4714, variável 614 | 2022 |
+| `pib` | R$ | agregado 5938, variável 37 | 2002 a 2023 |
+| `pib_per_capita` | R$ | API de pesquisas, pesquisa 38, indicador 47001 | 2010 a 2023 |
+| `vab_agropecuaria` | R$ | agregado 5938, variável 513 | 2002 a 2021 |
+| `vab_industria` | R$ | agregado 5938, variável 517 | 2002 a 2021 |
+| `vab_servicos` | R$ | agregado 5938, variável 6575 | 2002 a 2021 |
+| `vab_administracao_publica` | R$ | agregado 5938, variável 525 | 2002 a 2021 |
+
+O estado do RJ não é coletado: `indicator_values` exige um município.
+Fica para a etapa das telas.
+
+### Regras
+
+- **PIB e valor adicionado em reais.** A fonte entrega em "mil reais".
+  O coletor multiplica por 1000 e grava em R$. A resposta bruta fica
+  guardada como veio. Os outros indicadores são gravados sem conta.
+- **Estimativa e Censo são números diferentes.** A população estimada de
+  2026 (181.675 em Barra Mansa) e a do Censo 2022 (169.894) são dois
+  indicadores separados. A tela tem de dizer qual está mostrando.
+- **Ano sem dado não vira linha.** Quando a fonte manda "...", "-", "X"
+  ou vazio, nada é gravado. É o caso da estimativa nos anos de censo e do
+  valor adicionado por setor em 2022 e 2023 (a fonte ainda manda "...").
+- **Valores em reais da época**, sem correção pela inflação.
+- **PIB per capita é o do IBGE**, não uma conta nossa. Nessa API a cidade
+  vem com o código de 6 dígitos (`municipalities.ibge_code_6`).
+- `indicator_values.value` tem 4 casas; `source_url` é o endereço exato
+  da consulta; `confidence` é `automatic`.
+- A descrição de cada indicador, em linguagem simples, fica em
+  `indicators.description` e é escrita em `ibge.ts`.
+- Indicador que volta vazio onde já havia dado não é tocado, e a rodada
+  fica "suspicious". Valor que some da fonte não é apagado: fica um
+  registro "removed_from_source".
+
+### "Ver no site oficial"
+
+Página da cidade no IBGE Cidades. O modelo fica em
+`data_sources.config.publicUrlTemplate`:
+`https://cidades.ibge.gov.br/brasil/{uf}/{slug}/panorama`, trocando `{uf}`
+pela sigla do estado em minúsculas e `{slug}` pelo `slug` da cidade.
+
+O IBGE Cidades responde com verificação antirrobô a programas, então esse
+endereço **não é conferido pelo coletor**: precisa ser conferido à mão,
+no navegador, para cada cidade nova. O `source_url` de cada valor serve como segundo link, "dados
+desta consulta".

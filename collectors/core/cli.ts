@@ -3,12 +3,14 @@
 //   --simular-vazio   SÓ PARA TESTE: usa respostas vazias, sem acessar a fonte
 // Códigos de saída: 0 = success, 1 = failed, 2 = suspicious.
 import { prisma } from "../../lib/prisma";
+import { ibge } from "../ibge";
 import { siconfi } from "../siconfi";
 import { errorMessage, log } from "./log";
 import { runCollector } from "./runner";
 import type { Collector } from "./types";
 
 const collectors: Record<string, Collector> = {
+  [ibge.sourceSlug]: ibge,
   [siconfi.sourceSlug]: siconfi,
 };
 

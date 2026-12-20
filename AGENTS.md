@@ -39,8 +39,9 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 ## Coletores
 
 - O motor fica em `collectors/core/` e cada fonte em `collectors/<fonte>.ts`. As regras do motor e de cada campo estão em `collectors/LEIA-ME.md`: leia antes de mexer e atualize junto com o código.
-- Todo acesso a uma fonte passa por `collectors/core/http.ts` (intervalo mínimo da fonte, identificação do projeto, novas tentativas). Nunca burlar login, CAPTCHA ou bloqueio.
+- Todo acesso a uma fonte passa por `collectors/core/http.ts` (intervalo mínimo da fonte, identificação do projeto, novas tentativas). Nunca burlar login, CAPTCHA ou bloqueio. Ao primeiro bloqueio (403, verificação antirrobô), pare naquela fonte: não tente de novo, nem em outras páginas do mesmo site.
 - Coleta que volta vazia onde já havia dado não sobrescreve nada. Linhas nunca são apagadas pelo coletor.
+- Coletor nenhum usa o cliente global do banco: usa `ctx.db`. Depois de mexer no motor ou em um coletor, rode `pnpm collect:provas` (não grava nada e não acessa nenhuma fonte).
 - Nenhum agendamento de coleta existe ainda: as rodadas são manuais (`pnpm collect --source=<fonte>`).
 
 ## Documentos com dados pessoais (decisão de 18/12/2026)

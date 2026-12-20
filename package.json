@@ -9,7 +9,8 @@
     "lint": "eslint",
     "postinstall": "prisma generate",
     "db:seed": "tsx --env-file=.env prisma/seed.ts",
-    "collect": "tsx --env-file=.env collectors/core/cli.ts"
+    "collect": "tsx --env-file=.env collectors/core/cli.ts",
+    "collect:provas": "tsx --env-file=.env collectors/testes/provas.ts"
   },
   "engines": {
     "node": "24.x"

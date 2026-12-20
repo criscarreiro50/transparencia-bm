@@ -8,7 +8,7 @@
 //    A última data vista fica em data_sources.config.
 // 3. Grava cada valor em fiscal_entries. Valor que mudou gera ChangeLog.
 import type { Prisma } from "@prisma/client";
-import { prisma } from "../lib/prisma";
+import { atomic } from "./core/db";
 import type { Collector, CollectorContext, NormalizedResult, RawItem } from "./core/types";
 
 // ---------- Escopo desta etapa ----------
@@ -350,7 +350,7 @@ function wantedReports(
 async function fetchSiconfi(ctx: CollectorContext): Promise<RawItem[]> {
   const base = ctx.source.baseUrl.endsWith("/") ? ctx.source.baseUrl : `${ctx.source.baseUrl}/`;
   const seen = readConfig(ctx.source.config).deliveries ?? {};
-  const municipalities = await prisma.municipality.findMany({ where: { isActive: true } });
+  const municipalities = await ctx.db.municipality.findMany({ where: { isActive: true } });
   const currentYear = new Date().getFullYear();
   const raw: RawItem[] = [];
 
@@ -419,7 +419,7 @@ async function normalizeReport(
     annex: meta.annex,
     power: meta.power,
   };
-  const existing = await prisma.fiscalEntry.findMany({ where });
+  const existing = await ctx.db.fiscalEntry.findMany({ where });
   const rows = deriveRows(meta.annex, parseItems<SiconfiItem>(item.body, item.url));
 
   // Veio vazio onde já havia dado: não toca em nada.
@@ -428,7 +428,7 @@ async function normalizeReport(
   const existingByKey = new Map(existing.map((e) => [rowKey(e), e]));
   const seenKeys = new Set<string>();
   const toCreate: Prisma.FiscalEntryCreateManyInput[] = [];
-  const updates: Prisma.PrismaPromise<unknown>[] = [];
+  const updates: { id: string; data: Prisma.FiscalEntryUpdateInput }[] = [];
   const changes: Prisma.ChangeLogCreateManyInput[] = [];
   let changed = 0;
 
@@ -450,12 +450,10 @@ async function normalizeReport(
       old.unit !== row.unit ||
       old.sourceUrl !== item.url;
     if (!valueChanged && !rulesChanged) continue;
-    updates.push(
-      prisma.fiscalEntry.update({
-        where: { id: old.id },
-        data: { ...row, sourceUrl: item.url, collectedAt: item.fetchedAt },
-      }),
-    );
+    updates.push({
+      id: old.id,
+      data: { ...row, sourceUrl: item.url, collectedAt: item.fetchedAt },
+    });
     if (valueChanged) {
       changed++;
       changes.push({
@@ -472,7 +470,7 @@ async function normalizeReport(
   // Linha que sumiu da fonte (retificação): não é apagada, só registrada.
   const missing = existing.filter((e) => !seenKeys.has(rowKey(e)));
   if (missing.length > 0) {
-    const already = await prisma.changeLog.findMany({
+    const already = await ctx.db.changeLog.findMany({
       where: {
         entity: "fiscal_entries",
         changeType: "removed_from_source",
@@ -494,13 +492,16 @@ async function normalizeReport(
     }
   }
 
-  const operations: Prisma.PrismaPromise<unknown>[] = [];
-  for (let i = 0; i < toCreate.length; i += 500) {
-    operations.push(prisma.fiscalEntry.createMany({ data: toCreate.slice(i, i + 500) }));
+  // O relatório inteiro é gravado de uma vez: ou tudo, ou nada.
+  if (toCreate.length + updates.length + changes.length > 0) {
+    await atomic(ctx.db, async (tx) => {
+      for (let i = 0; i < toCreate.length; i += 500) {
+        await tx.fiscalEntry.createMany({ data: toCreate.slice(i, i + 500) });
+      }
+      for (const u of updates) await tx.fiscalEntry.update({ where: { id: u.id }, data: u.data });
+      if (changes.length > 0) await tx.changeLog.createMany({ data: changes });
+    });
   }
-  operations.push(...updates);
-  if (changes.length > 0) operations.push(prisma.changeLog.createMany({ data: changes }));
-  if (operations.length > 0) await prisma.$transaction(operations);
 
   return { upserted: toCreate.length + updates.length, changed, suspicious: false };
 }
@@ -525,11 +526,11 @@ async function normalizeSiconfi(ctx: CollectorContext, raw: RawItem[]): Promise<
   }
 
   // Guarda a data de cada entrega já gravada, para a próxima rodada pular.
-  const fresh = await prisma.dataSource.findUniqueOrThrow({ where: { id: ctx.source.id } });
+  const fresh = await ctx.db.dataSource.findUniqueOrThrow({ where: { id: ctx.source.id } });
   const config = readConfig(fresh.config);
   const deliveries = { ...(config.deliveries ?? {}) };
   for (const [key, state] of delivered) if (state.ok) deliveries[key] = state.stamp;
-  await prisma.dataSource.update({
+  await ctx.db.dataSource.update({
     where: { id: ctx.source.id },
     data: { config: { ...config, publicUrl: SICONFI_PUBLIC_URL, deliveries } },
   });
