@@ -28,6 +28,14 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 3. **Busca.** A busca do Portal só indexa atos de interesse público (contratos, licitações, decretos, leis). Em `gazette_acts`, o ato só entra na busca com `is_searchable = true`; o padrão é `false` e a `search_vector` fica vazia nesse caso. Nunca marque como pesquisável ato com dado de saúde ou de pessoa sem interesse público. O texto inteiro da edição (`gazette_editions.full_text`) nunca alimenta a busca.
 4. **Unidade em `fiscal_entries`.** A tabela guarda valores em reais (`unit = brl`) e percentuais (`unit = percent`) lado a lado. Toda soma, total ou média de `fiscal_entries` filtra por `unit`. Nunca some percentual com reais.
 
+## Rotina de todo commit
+
+1. Antes do commit: `pnpm lint` e `pnpm build`.
+2. Depois do push: conferir que o deploy da Vercel ficou `success`. O `pnpm build` local não basta, porque a Vercel reaproveita cache de uma instalação anterior. A consulta é pública e não pede login:
+   `https://api.github.com/repos/criscarreiro50/transparencia-bm/commits/<commit>/status`
+   O campo `state` deve ser `success` (enquanto o build roda, vem `pending`). Se vier `failure`, o site no ar continua no commit anterior: parar e avisar.
+3. O script `build` roda `prisma generate` antes do `next build` de propósito. Sem isso, a Vercel pode compilar com um Prisma Client gerado de um schema antigo (aconteceu nos commits `3e49836` e `9763643`). Não tirar, nem o `postinstall`.
+
 ## Coletores
 
 - O motor fica em `collectors/core/` e cada fonte em `collectors/<fonte>.ts`. As regras do motor e de cada campo estão em `collectors/LEIA-ME.md`: leia antes de mexer e atualize junto com o código.
