@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Pastas de trabalho que ficam fora do Git:
+    ".fase0/**",
+    "entrada/**",
+    "docs/**",
   ]),
 ]);
 

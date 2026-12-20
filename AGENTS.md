@@ -26,6 +26,14 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
    Existem também duas travas (`CHECK`) que o Prisma não enxerga e que não podem ser removidas: `contracts_pncp_ou_documento_check` (todo contrato tem `pncp_id` ou `document_id`) e `source_documents_dados_pessoais_bucket_check` (documento com dados pessoais só no bucket restrito).
 2. **RLS.** Toda tabela nova precisa de RLS ligado (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) na mesma migration que a cria, sem nenhuma política para `anon` ou `authenticated`. O site lê o banco só pelo servidor, com o Prisma. Ao criar tabela, aumente também o `MIN_PUBLIC_TABLES` em `.github/workflows/backup.yml`.
 3. **Busca.** A busca do Portal só indexa atos de interesse público (contratos, licitações, decretos, leis). Em `gazette_acts`, o ato só entra na busca com `is_searchable = true`; o padrão é `false` e a `search_vector` fica vazia nesse caso. Nunca marque como pesquisável ato com dado de saúde ou de pessoa sem interesse público. O texto inteiro da edição (`gazette_editions.full_text`) nunca alimenta a busca.
+4. **Unidade em `fiscal_entries`.** A tabela guarda valores em reais (`unit = brl`) e percentuais (`unit = percent`) lado a lado. Toda soma, total ou média de `fiscal_entries` filtra por `unit`. Nunca some percentual com reais.
+
+## Coletores
+
+- O motor fica em `collectors/core/` e cada fonte em `collectors/<fonte>.ts`. As regras do motor e de cada campo estão em `collectors/LEIA-ME.md`: leia antes de mexer e atualize junto com o código.
+- Todo acesso a uma fonte passa por `collectors/core/http.ts` (intervalo mínimo da fonte, identificação do projeto, novas tentativas). Nunca burlar login, CAPTCHA ou bloqueio.
+- Coleta que volta vazia onde já havia dado não sobrescreve nada. Linhas nunca são apagadas pelo coletor.
+- Nenhum agendamento de coleta existe ainda: as rodadas são manuais (`pnpm collect --source=<fonte>`).
 
 ## Documentos com dados pessoais (decisão de 18/12/2026)
 

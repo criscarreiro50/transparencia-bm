@@ -1,5 +1,5 @@
 // ============================================================
-// transparencia-bm — Schema Prisma v1.2 (20/12/2026)
+// transparencia-bm — Schema Prisma v1.3 (20/12/2026)
 // Portal "O Dinheiro é Nosso" — começa por Barra Mansa (RJ)
 // Banco: PostgreSQL (Supabase, projeto odinheiroenosso, São Paulo)
 //
@@ -26,6 +26,8 @@
 // 6. SourceDocument: página de origem obrigatória, link do arquivo
 //    opcional, quem obteve e como, dados pessoais e bucket.
 // 7. Boletim: cada ato diz se entra na busca (padrão: não).
+//
+// Mudança da v1.3: FiscalEntry ganhou "unit" (reais ou percentual).
 //
 // Existem no banco, criados por SQL manual, e NÃO aparecem aqui
 // (lista completa e regras no AGENTS.md, "Regras do banco"):
@@ -118,6 +120,14 @@ enum FiscalPeriodScope {
   in_period
   year_to_date
   not_applicable
+}
+
+// Unidade do valor de um lançamento fiscal. Os relatórios do SICONFI
+// trazem, na mesma tabela, colunas em reais e colunas em percentual.
+// REGRA: toda soma ou total filtra por unit. Nunca somar percent com brl.
+enum FiscalUnit {
+  brl
+  percent
 }
 
 // Quem obteve o documento
@@ -679,6 +689,7 @@ model FiscalEntry {
   stage          ExpenseStage      @default(not_applicable)
   periodScope    FiscalPeriodScope @default(not_applicable) @map("period_scope")
   amount         Decimal           @db.Decimal(14, 2)
+  unit           FiscalUnit        @default(brl) // reais ou percentual (colunas com "%")
   sourceUrl      String            @map("source_url")
   collectedAt    DateTime          @map("collected_at")
   confidence     ConfidenceLevel   @default(automatic)
