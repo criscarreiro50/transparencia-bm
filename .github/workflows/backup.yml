@@ -26,8 +26,8 @@ env:
   PG_BIN: "/usr/lib/postgresql/17/bin"
   # Abaixo disso o dump é considerado vazio ou quebrado.
   MIN_DUMP_BYTES: "20000"
-  # Tabelas do schema public que precisam estar no dump (25 + _prisma_migrations).
-  MIN_PUBLIC_TABLES: "26"
+  # Tabelas do schema public que precisam estar no dump (26 + _prisma_migrations).
+  MIN_PUBLIC_TABLES: "27"
 
 jobs:
   backup:

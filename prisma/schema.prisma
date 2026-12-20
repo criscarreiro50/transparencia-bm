@@ -1,5 +1,5 @@
 // ============================================================
-// transparencia-bm — Schema Prisma v1.1 (16/12/2026)
+// transparencia-bm — Schema Prisma v1.2 (20/12/2026)
 // Portal "O Dinheiro é Nosso" — começa por Barra Mansa (RJ)
 // Banco: PostgreSQL (Supabase, projeto odinheiroenosso, São Paulo)
 //
@@ -12,6 +12,26 @@
 // 3. Selo de confiança (ConfidenceLevel) + documentId em cada tabela de dados.
 // 4. ManualEntry: entrada manual no /admin, sempre com documento oficial
 //    anexado e segunda conferência antes de publicar.
+//
+// Mudanças desde a v1.1 (o que a Fase 0 encontrou nas fontes):
+// 1. Órgãos: tipo "fundo". Cidades: código IBGE de 6 dígitos.
+// 2. Fontes: intervalo mínimo entre acessos, por fonte.
+// 3. FiscalEntry: chave única nova (poder + conta + nome da conta +
+//    nome da coluna), "no período / acumulado", dotação atualizada,
+//    subfunção.
+// 4. Licitação por processo: os registros do PNCP ficam em
+//    ProcurementRecord (pode haver mais de um por processo).
+// 5. Contrato: pncpId opcional (contrato que só saiu no Boletim),
+//    número normalizado, data de publicação e regra dos valores.
+// 6. SourceDocument: página de origem obrigatória, link do arquivo
+//    opcional, quem obteve e como, dados pessoais e bucket.
+// 7. Boletim: cada ato diz se entra na busca (padrão: não).
+//
+// Existem no banco, criados por SQL manual, e NÃO aparecem aqui
+// (lista completa e regras no AGENTS.md, "Regras do banco"):
+// - colunas search_vector e seus índices GIN (contracts, gazette_acts);
+// - índice único parcial contracts_agency_number_sem_pncp_key;
+// - travas (CHECK) em contracts e source_documents.
 // ============================================================
 
 generator client {
@@ -59,6 +79,7 @@ enum AgencyKind {
   camara
   autarquia
   fundacao
+  fundo // fundos com CNPJ próprio (saúde, assistência social...)
 }
 
 enum ContractStatus {
@@ -83,11 +104,33 @@ enum FiscalCategory {
 }
 
 enum ExpenseStage {
-  budgeted
+  budgeted // dotação inicial
+  budgeted_updated // dotação atualizada
   committed
   liquidated
   paid
   not_applicable
+}
+
+// O valor é do período (ex.: "no bimestre") ou acumulado no ano
+// (ex.: "até o bimestre")?
+enum FiscalPeriodScope {
+  in_period
+  year_to_date
+  not_applicable
+}
+
+// Quem obteve o documento
+enum ObtainedByKind {
+  person // uma pessoa baixou à mão
+  agent // um coletor ou outro programa
+}
+
+// Em qual bucket do Storage o arquivo está. Os valores são os nomes
+// dos buckets.
+enum StorageBucket {
+  documentos
+  documentos_restritos @map("documentos-restritos")
 }
 
 enum EmploymentBond {
@@ -130,16 +173,16 @@ enum HighlightStatus {
 
 // Selo de confiança exibido ao lado de cada número
 enum ConfidenceLevel {
-  automatic               // veio de API ou de planilha/CSV
+  automatic // veio de API ou de planilha/CSV
   extracted_from_document // extraído de PDF com texto
-  manually_verified       // digitado ou corrigido por uma pessoa olhando o documento
+  manually_verified // digitado ou corrigido por uma pessoa olhando o documento
 }
 
 enum ManualEntryStatus {
-  draft          // digitado, ainda não enviado
+  draft // digitado, ainda não enviado
   pending_review // aguardando a segunda conferência
-  approved       // conferido por outra pessoa e publicado
-  rejected       // recusado na conferência
+  approved // conferido por outra pessoa e publicado
+  rejected // recusado na conferência
 }
 
 // ============================================================
@@ -147,13 +190,14 @@ enum ManualEntryStatus {
 // ============================================================
 
 model Municipality {
-  id         String  @id @default(cuid())
-  ibgeCode   String  @unique @map("ibge_code") // Barra Mansa: 3300407 (confirmar na Fase 0)
-  slug       String  @unique // "barra-mansa" → endereços /barra-mansa/...
-  name       String
-  state      String  @default("RJ")
-  isActive   Boolean @default(false) @map("is_active") // true = cidade com portal próprio; false = só comparação
-  config     Json? // parâmetros da cidade: CNPJs, URLs do portal municipal, código SAPL...
+  id        String  @id @default(cuid())
+  ibgeCode  String  @unique @map("ibge_code") // 7 dígitos. Barra Mansa: 3300407
+  ibgeCode6 String  @unique @map("ibge_code_6") // 6 dígitos (sem o verificador), usado por SIOPE e SIOPS: 330040
+  slug      String  @unique // "barra-mansa" → endereços /barra-mansa/...
+  name      String
+  state     String  @default("RJ")
+  isActive  Boolean @default(false) @map("is_active") // true = cidade com portal próprio; false = só comparação
+  config    Json? // parâmetros da cidade: CNPJs, URLs do portal municipal, código SAPL...
 
   agencies         Agency[]
   fiscalEntries    FiscalEntry[]
@@ -178,13 +222,14 @@ model Municipality {
 // ============================================================
 
 model User {
-  id         String      @id @default(cuid())
-  authId     String      @unique @map("auth_id") // id do Supabase Auth
-  email      String      @unique
-  name       String
-  role       UserRole    @default(editor)
-  isActive   Boolean     @default(true) @map("is_active")
-  highlights Highlight[]
+  id                String           @id @default(cuid())
+  authId            String           @unique @map("auth_id") // id do Supabase Auth
+  email             String           @unique
+  name              String
+  role              UserRole         @default(editor)
+  isActive          Boolean          @default(true) @map("is_active")
+  highlights        Highlight[]
+  documentsObtained SourceDocument[] @relation("DocumentObtainedBy")
 
   manualEntriesCreated  ManualEntry[] @relation("ManualEntryCreatedBy")
   manualEntriesReviewed ManualEntry[] @relation("ManualEntryReviewedBy")
@@ -201,21 +246,24 @@ model User {
 // ============================================================
 
 model DataSource {
-  id             String           @id @default(cuid())
-  slug           String           @unique // pncp, siconfi, ibge, transparencia_federal, bm_portal_municipal...
-  name           String
-  baseUrl        String           @map("base_url")
-  accessType     AccessType       @map("access_type")
-  schedule       String // expressão cron
-  isActive       Boolean          @default(true) @map("is_active")
-  config         Json?
-  lastSuccessAt  DateTime?        @map("last_success_at")
-  municipalityId String?          @map("municipality_id")
-  municipality   Municipality?    @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
-  runs           CollectionRun[]
-  documents      SourceDocument[]
-  createdAt      DateTime         @default(now()) @map("created_at")
-  updatedAt      DateTime         @updatedAt @map("updated_at")
+  id                 String           @id @default(cuid())
+  slug               String           @unique // pncp, siconfi, ibge, transparencia_federal, bm_portal_municipal...
+  name               String
+  baseUrl            String           @map("base_url")
+  accessType         AccessType       @map("access_type")
+  schedule           String // expressão cron
+  isActive           Boolean          @default(true) @map("is_active")
+  // Tempo mínimo, em segundos, entre dois acessos à fonte. Padrão: 1.
+  // O SAPL da Câmara exige 60 no robots.txt. Todo coletor respeita este campo.
+  minIntervalSeconds Int              @default(1) @map("min_interval_seconds")
+  config             Json?
+  lastSuccessAt      DateTime?        @map("last_success_at")
+  municipalityId     String?          @map("municipality_id")
+  municipality       Municipality?    @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
+  runs               CollectionRun[]
+  documents          SourceDocument[]
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
 
   @@map("data_sources")
 }
@@ -269,46 +317,74 @@ model RawSnapshot {
 // SOURCE DOCUMENT — cópia guardada do documento oficial
 // Uma linha por versão. Se o arquivo mudar na fonte, entra uma nova
 // linha apontando para a anterior; a antiga nunca é apagada.
+//
+// Dados pessoais (decisão de 18/12/2026): o documento oficial e público
+// fica sempre disponível para download no Portal, inteiro. Se ele tiver
+// dados pessoais (ex.: Boletim Oficial), o arquivo fica no bucket
+// restrito e é entregue por uma rota do próprio Portal, fora dos
+// buscadores (ver AGENTS.md). O banco recusa documento com
+// containsPersonalData = true fora do bucket restrito (trava
+// source_documents_dados_pessoais_bucket_check, criada por SQL).
+//
+// Manifesto de entrada: documentos baixados à mão chegam por uma
+// planilha (modelos/manifesto-entrada.csv). Cada linha vira uma linha
+// aqui: arquivo → originalFilename; link oficial do arquivo → fileUrl;
+// página de origem → sourcePageUrl; data do download → collectedAt;
+// quem baixou → obtainedByKind/obtainedByName; observação → obtainedNote;
+// contém dados pessoais → containsPersonalData; título → title.
+// O sha256 é calculado na importação, nunca digitado.
 // ============================================================
 
 model SourceDocument {
-  id             String        @id @default(cuid())
-  municipalityId String?       @map("municipality_id")
-  municipality   Municipality? @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
-  sourceId       String?       @map("source_id")
-  source         DataSource?   @relation(fields: [sourceId], references: [id], onDelete: SetNull)
-  runId          String?       @map("run_id") // vazio = anexado manualmente no /admin
+  id             String         @id @default(cuid())
+  municipalityId String?        @map("municipality_id")
+  municipality   Municipality?  @relation(fields: [municipalityId], references: [id], onDelete: SetNull)
+  sourceId       String?        @map("source_id")
+  source         DataSource?    @relation(fields: [sourceId], references: [id], onDelete: SetNull)
+  runId          String?        @map("run_id") // vazio = anexado manualmente no /admin
   run            CollectionRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
 
-  title       String
-  officialUrl String   @map("official_url") // link para o site oficial (sempre exibido)
-  storagePath String   @unique @map("storage_path") // fonte/ano/tipo/numero_data.pdf no bucket
-  mimeType    String   @map("mime_type")
-  sizeBytes   Int      @map("size_bytes")
-  sha256      String
-  isPublic    Boolean  @default(true) @map("is_public") // false = não exibir o download (ex.: folha)
-  collectedAt DateTime @map("collected_at")
+  title                String
+  sourcePageUrl        String        @map("source_page_url") // página do site oficial onde o documento aparece (sempre exibida)
+  fileUrl              String?       @map("file_url") // link direto do arquivo; vazio quando a fonte só dá link temporário (Boletim)
+  originalFilename     String?       @map("original_filename") // nome do arquivo como veio da fonte
+  storageBucket        StorageBucket @default(documentos_restritos) @map("storage_bucket")
+  storagePath          String        @unique @map("storage_path") // fonte/ano/tipo/numero_data.pdf no bucket
+  mimeType             String        @map("mime_type")
+  sizeBytes            Int           @map("size_bytes")
+  sha256               String
+  isPublic             Boolean       @default(true) @map("is_public") // true = o Portal oferece o download (Boletim: sim; folha: não)
+  containsPersonalData Boolean       @default(false) @map("contains_personal_data") // true = só no bucket restrito
+  collectedAt          DateTime      @map("collected_at") // data do download
 
-  previousVersionId String?          @unique @map("previous_version_id")
-  previousVersion   SourceDocument?  @relation("DocumentVersions", fields: [previousVersionId], references: [id], onDelete: Restrict)
-  nextVersion       SourceDocument?  @relation("DocumentVersions")
+  obtainedByKind ObtainedByKind @map("obtained_by_kind")
+  obtainedByName String         @map("obtained_by_name") // nome da pessoa ou do coletor (ex.: "coletor pncp")
+  obtainedById   String?        @map("obtained_by_id") // preenchido quando quem obteve é um usuário do /admin
+  obtainedBy     User?          @relation("DocumentObtainedBy", fields: [obtainedById], references: [id], onDelete: SetNull)
+  obtainedNote   String?        @map("obtained_note") // como foi obtido (ex.: item e botão clicados)
 
-  procurements        Procurement[]
-  contracts           Contract[]
-  contractAmendments  ContractAmendment[]
-  fiscalEntries       FiscalEntry[]
-  federalTransfers    FederalTransfer[]
-  payrollEntries      PayrollEntry[]
-  gazetteEditions     GazetteEdition[]
-  bills               Bill[]
-  councilExpenses     CouncilExpense[]
-  indicatorValues     IndicatorValue[]
-  manualEntries       ManualEntry[]
+  previousVersionId String?         @unique @map("previous_version_id")
+  previousVersion   SourceDocument? @relation("DocumentVersions", fields: [previousVersionId], references: [id], onDelete: Restrict)
+  nextVersion       SourceDocument? @relation("DocumentVersions")
+
+  procurements       Procurement[]
+  procurementRecords ProcurementRecord[]
+  contracts          Contract[]
+  contractAmendments ContractAmendment[]
+  fiscalEntries      FiscalEntry[]
+  federalTransfers   FederalTransfer[]
+  payrollEntries     PayrollEntry[]
+  gazetteEditions    GazetteEdition[]
+  bills              Bill[]
+  councilExpenses    CouncilExpense[]
+  indicatorValues    IndicatorValue[]
+  manualEntries      ManualEntry[]
 
   createdAt DateTime @default(now()) @map("created_at")
 
   @@index([sha256])
-  @@index([officialUrl])
+  @@index([fileUrl])
+  @@index([sourcePageUrl])
   @@map("source_documents")
 }
 
@@ -404,31 +480,75 @@ model Supplier {
 }
 
 // ============================================================
-// PROCUREMENT — licitações / contratações (PNCP)
+// PROCUREMENT — licitações / contratações, uma linha por PROCESSO
 // ============================================================
+// O PNCP pode ter mais de um registro do mesmo processo (exemplo real:
+// processo 1025/2026 da Fundação de Cultura, com os registros "035/2026"
+// e "27"). Aqui eles são UMA licitação; cada registro do PNCP fica em
+// ProcurementRecord.
+//
+// Como identificar: mesmo órgão + mesmo processKey.
+// processKey = número do processo "limpo": sem espaços, sem zeros à
+// esquerda e com o ano ("00001025/2026" e "1025/2026" → "1025/2026").
+// Se o PNCP não informar o processo, processKey = "pncp:" + id do
+// registro, e cada registro vira a sua própria licitação.
+// Os campos abaixo (number, object, status...) vêm do registro
+// publicado por último.
+// A regra nasceu de um exemplo só: se ela juntar o que não devia, os
+// registros originais continuam inteiros em ProcurementRecord.
 
 model Procurement {
-  id             String          @id @default(cuid())
-  pncpId         String          @unique @map("pncp_id")
-  agencyId       String          @map("agency_id")
-  agency         Agency          @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  id             String              @id @default(cuid())
+  agencyId       String              @map("agency_id")
+  agency         Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  processNumber  String?             @map("process_number") // como veio da fonte
+  processKey     String              @map("process_key") // ver a regra acima
   number         String
   modality       String
   object         String
-  estimatedValue Decimal?        @map("estimated_value") @db.Decimal(14, 2)
+  estimatedValue Decimal?            @map("estimated_value") @db.Decimal(14, 2)
   status         String
-  publishedAt    DateTime?       @map("published_at") @db.Date
-  sourceUrl      String          @map("source_url")
-  collectedAt    DateTime        @map("collected_at")
-  confidence     ConfidenceLevel @default(automatic)
-  documentId     String?         @map("document_id")
-  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  publishedAt    DateTime?           @map("published_at") @db.Date
+  sourceUrl      String              @map("source_url")
+  collectedAt    DateTime            @map("collected_at")
+  confidence     ConfidenceLevel     @default(automatic)
+  documentId     String?             @map("document_id")
+  document       SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
   contracts      Contract[]
-  createdAt      DateTime        @default(now()) @map("created_at")
-  updatedAt      DateTime        @updatedAt @map("updated_at")
+  records        ProcurementRecord[]
+  createdAt      DateTime            @default(now()) @map("created_at")
+  updatedAt      DateTime            @updatedAt @map("updated_at")
 
+  @@unique([agencyId, processKey])
   @@index([agencyId, publishedAt])
   @@map("procurements")
+}
+
+// ============================================================
+// PROCUREMENT RECORD — cada registro do PNCP de uma licitação
+// ============================================================
+
+model ProcurementRecord {
+  id               String          @id @default(cuid())
+  procurementId    String          @map("procurement_id")
+  procurement      Procurement     @relation(fields: [procurementId], references: [id], onDelete: Restrict)
+  pncpId           String          @unique @map("pncp_id") // numeroControlePNCP
+  number           String // número da compra como informado (ex.: "035/2026" ou "27")
+  processNumber    String?         @map("process_number") // como informado (ex.: "00001025/2026")
+  object           String
+  estimatedValue   Decimal?        @map("estimated_value") @db.Decimal(14, 2)
+  homologatedValue Decimal?        @map("homologated_value") @db.Decimal(14, 2)
+  publishedAt      DateTime?       @map("published_at") @db.Date // data de publicação no PNCP
+  sourceUrl        String          @map("source_url")
+  collectedAt      DateTime        @map("collected_at")
+  confidence       ConfidenceLevel @default(automatic)
+  documentId       String?         @map("document_id")
+  document         SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt        DateTime        @default(now()) @map("created_at")
+  updatedAt        DateTime        @updatedAt @map("updated_at")
+
+  @@index([procurementId])
+  @@map("procurement_records")
 }
 
 // ============================================================
@@ -440,37 +560,65 @@ model Procurement {
 // 20261216180100_seguranca_e_busca e NÃO aparecem aqui de propósito.
 // Não podem ser removidas: se uma migration nova trouxer DROP delas,
 // apague essas linhas antes de aplicar.
+//
+// CONTRATO SEM PNCP: um contrato pode existir só no Boletim Oficial
+// (exemplo real: 033/2026 da Fundação de Cultura). Por isso pncpId é
+// opcional. Duas travas no banco, criadas por SQL:
+// 1. contracts_pncp_ou_documento_check: todo contrato tem pncpId OU
+//    documentId. Sem nenhum dos dois, o banco recusa.
+// 2. contracts_agency_number_sem_pncp_key (índice único parcial): entre
+//    os contratos SEM pncpId, não pode haver dois com o mesmo órgão e o
+//    mesmo numberKey.
+// numberKey = número do contrato "limpo": sem espaços, sem zeros à
+// esquerda e com o ano ("033/2026" → "33/2026"). Vale para todo contrato.
+//
+// REGRA PARA O COLETOR (a lógica fica para depois): antes de criar um
+// contrato vindo do PNCP, procurar um contrato do mesmo órgão com o
+// mesmo numberKey e pncpId vazio. Se existir, é o mesmo contrato:
+// preencher o pncpId NESSE registro e atualizar os dados, sem criar
+// outro. O documento do Boletim continua ligado a ele.
+//
+// VALORES (o PNCP tem valorInicial, valorGlobal, valorParcela e
+// valorAcumulado; o valorGlobal vem zerado com frequência):
+// - initialValue = valorInicial;
+// - currentValue = valorAcumulado; se vier zerado, valorGlobal; se
+//   também vier zerado, valorInicial.
+// Os quatro campos originais ficam guardados em RawSnapshot.
+// Valores que chegam como texto ("5.475,00") são convertidos no coletor.
 
 model Contract {
-  id            String              @id @default(cuid())
-  pncpId        String              @unique @map("pncp_id")
-  agencyId      String              @map("agency_id")
-  agency        Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
-  supplierId    String              @map("supplier_id")
-  supplier      Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
-  procurementId String?             @map("procurement_id")
-  procurement   Procurement?        @relation(fields: [procurementId], references: [id], onDelete: SetNull)
-  number        String
-  object        String // + tsvector via migration SQL
-  modality      String?
-  isPriceRegistry Boolean           @default(false) @map("is_price_registry") // ata de registro de preços: selo "teto, não é gasto"
-  initialValue  Decimal             @map("initial_value") @db.Decimal(14, 2)
-  currentValue  Decimal             @map("current_value") @db.Decimal(14, 2)
-  signedAt      DateTime?           @map("signed_at") @db.Date
-  startsAt      DateTime?           @map("starts_at") @db.Date
-  endsAt        DateTime?           @map("ends_at") @db.Date
-  status        ContractStatus      @default(active)
-  sourceUrl     String              @map("source_url")
-  collectedAt   DateTime            @map("collected_at")
-  recordHash    String              @map("record_hash")
-  confidence    ConfidenceLevel     @default(automatic)
-  documentId    String?             @map("document_id")
-  document      SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
-  amendments    ContractAmendment[]
-  createdAt     DateTime            @default(now()) @map("created_at")
-  updatedAt     DateTime            @updatedAt @map("updated_at")
+  id              String              @id @default(cuid())
+  pncpId          String?             @unique @map("pncp_id") // vazio = contrato que ainda não apareceu no PNCP
+  agencyId        String              @map("agency_id")
+  agency          Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  supplierId      String              @map("supplier_id")
+  supplier        Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  procurementId   String?             @map("procurement_id")
+  procurement     Procurement?        @relation(fields: [procurementId], references: [id], onDelete: SetNull)
+  number          String // como veio da fonte
+  numberKey       String              @map("number_key") // ver a regra acima
+  object          String // + tsvector via migration SQL
+  modality        String?
+  isPriceRegistry Boolean             @default(false) @map("is_price_registry") // ata de registro de preços: selo "teto, não é gasto"
+  initialValue    Decimal             @map("initial_value") @db.Decimal(14, 2)
+  currentValue    Decimal             @map("current_value") @db.Decimal(14, 2)
+  signedAt        DateTime?           @map("signed_at") @db.Date
+  publishedAt     DateTime?           @map("published_at") @db.Date // publicação no PNCP (é a data que a API usa no filtro)
+  startsAt        DateTime?           @map("starts_at") @db.Date
+  endsAt          DateTime?           @map("ends_at") @db.Date
+  status          ContractStatus      @default(active)
+  sourceUrl       String              @map("source_url")
+  collectedAt     DateTime            @map("collected_at")
+  recordHash      String              @map("record_hash")
+  confidence      ConfidenceLevel     @default(automatic)
+  documentId      String?             @map("document_id")
+  document        SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  amendments      ContractAmendment[]
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
 
   @@index([agencyId, signedAt])
+  @@index([agencyId, numberKey])
   @@index([supplierId])
   @@index([status])
   @@map("contracts")
@@ -502,32 +650,44 @@ model ContractAmendment {
 // ============================================================
 // FISCAL ENTRY — lançamentos do SICONFI (RREO, RGF, DCA)
 // ============================================================
+// Cada linha é um valor: uma conta, numa coluna, de um anexo.
+// No RREO Anexo 02 o código da conta é igual para todas as funções; o
+// que muda é o nome da conta. Por isso a chave única usa também o nome
+// da conta e o nome da coluna (testado nas amostras de 18/12/2026:
+// nenhuma repetição em RREO, RGF e DCA).
+// Função e subfunção vêm misturadas na fonte; o coletor separa.
+// Colunas de percentual e de saldo podem ser calculadas e o coletor
+// pode deixá-las de fora.
 
 model FiscalEntry {
-  id             String           @id @default(cuid())
-  municipalityId String           @map("municipality_id")
-  municipality   Municipality     @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
-  agencyId       String?          @map("agency_id")
-  agency         Agency?          @relation(fields: [agencyId], references: [id], onDelete: SetNull)
+  id             String            @id @default(cuid())
+  municipalityId String            @map("municipality_id")
+  municipality   Municipality      @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  agencyId       String?           @map("agency_id")
+  agency         Agency?           @relation(fields: [agencyId], references: [id], onDelete: SetNull)
   year           Int
   period         Int // bimestre (RREO) ou quadrimestre (RGF); 0 = anual (DCA)
-  reportType     FiscalReportType @map("report_type")
+  reportType     FiscalReportType  @map("report_type")
   annex          String
-  accountCode    String           @map("account_code")
-  accountName    String           @map("account_name")
+  power          String            @default("") // poder, como na fonte (RGF: "E" Executivo, "L" Legislativo); vazio = não se aplica
+  accountCode    String            @map("account_code")
+  accountName    String            @map("account_name")
+  columnName     String            @map("column_name") // nome da coluna como veio da fonte (ex.: "DESPESAS LIQUIDADAS ATÉ O BIMESTRE (d)")
   category       FiscalCategory
   function       String?
-  stage          ExpenseStage     @default(not_applicable)
-  amount         Decimal          @db.Decimal(14, 2)
-  sourceUrl      String           @map("source_url")
-  collectedAt    DateTime         @map("collected_at")
-  confidence     ConfidenceLevel  @default(automatic)
-  documentId     String?          @map("document_id")
-  document       SourceDocument?  @relation(fields: [documentId], references: [id], onDelete: SetNull)
-  createdAt      DateTime         @default(now()) @map("created_at")
-  updatedAt      DateTime         @updatedAt @map("updated_at")
+  subfunction    String?
+  stage          ExpenseStage      @default(not_applicable)
+  periodScope    FiscalPeriodScope @default(not_applicable) @map("period_scope")
+  amount         Decimal           @db.Decimal(14, 2)
+  sourceUrl      String            @map("source_url")
+  collectedAt    DateTime          @map("collected_at")
+  confidence     ConfidenceLevel   @default(automatic)
+  documentId     String?           @map("document_id")
+  document       SourceDocument?   @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt      DateTime          @default(now()) @map("created_at")
+  updatedAt      DateTime          @updatedAt @map("updated_at")
 
-  @@unique([municipalityId, year, period, reportType, annex, accountCode, stage])
+  @@unique([municipalityId, year, period, reportType, annex, power, accountCode, accountName, columnName])
   @@index([municipalityId, year, category])
   @@map("fiscal_entries")
 }
@@ -621,7 +781,7 @@ model GazetteEdition {
   publishedAt    DateTime        @map("published_at") @db.Date
   pdfUrl         String          @map("pdf_url")
   pageCount      Int?            @map("page_count")
-  fullText       String?         @map("full_text")
+  fullText       String?         @map("full_text") // texto inteiro da edição: pode ter dados pessoais e NUNCA alimenta a busca
   collectedAt    DateTime        @map("collected_at")
   confidence     ConfidenceLevel @default(extracted_from_document)
   documentId     String?         @map("document_id") // a cópia do PDF fica em SourceDocument
@@ -639,20 +799,28 @@ model GazetteEdition {
 // ============================================================
 // ATENÇÃO: no banco, esta tabela tem também a coluna "search_vector"
 // (busca em português, gerada a partir de "text") e o índice
-// "gazette_acts_search_vector_idx". Elas foram criadas por SQL na migration
-// 20261216180100_seguranca_e_busca e NÃO aparecem aqui de propósito.
+// "gazette_acts_search_vector_idx". Elas foram criadas por SQL (migrations
+// 20261216180100_seguranca_e_busca e 20261220120000_schema_v1_2) e NÃO
+// aparecem aqui de propósito.
 // Não podem ser removidas: se uma migration nova trouxer DROP delas,
 // apague essas linhas antes de aplicar.
+//
+// BUSCA: só entram na busca os atos de interesse público (contratos,
+// licitações, decretos, leis), marcados com isSearchable = true. O padrão
+// é false. No banco, a "search_vector" fica vazia quando isSearchable é
+// false, então um ato com dado de saúde ou de pessoa que não interessa
+// não aparece na busca nem por engano de consulta.
 
 model GazetteAct {
-  id        String         @id @default(cuid())
-  editionId String         @map("edition_id")
-  edition   GazetteEdition @relation(fields: [editionId], references: [id], onDelete: Cascade)
-  actType   GazetteActType @map("act_type")
-  title     String
-  text      String // + tsvector (portuguese) via migration SQL
-  page      Int?
-  createdAt DateTime       @default(now()) @map("created_at")
+  id           String         @id @default(cuid())
+  editionId    String         @map("edition_id")
+  edition      GazetteEdition @relation(fields: [editionId], references: [id], onDelete: Cascade)
+  actType      GazetteActType @map("act_type")
+  title        String
+  text         String // + tsvector (portuguese) via migration SQL
+  isSearchable Boolean        @default(false) @map("is_searchable") // true = entra na busca do Portal
+  page         Int?
+  createdAt    DateTime       @default(now()) @map("created_at")
 
   @@index([editionId])
   @@index([actType])

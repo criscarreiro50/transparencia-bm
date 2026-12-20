@@ -18,5 +18,23 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 
 ## Regras do banco
 
-1. **Colunas de busca.** As tabelas `contracts` e `gazette_acts` têm no banco a coluna `search_vector` e um índice GIN, criados por SQL manual e ausentes do `prisma/schema.prisma` de propósito. Toda migration que gerar `DROP` de `search_vector` (ou dos índices `contracts_search_vector_idx` e `gazette_acts_search_vector_idx`) deve ter essas linhas removidas antes de aplicar.
-2. **RLS.** Toda tabela nova precisa de RLS ligado (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) na mesma migration que a cria, sem nenhuma política para `anon` ou `authenticated`. O site lê o banco só pelo servidor, com o Prisma.
+1. **Objetos criados por SQL manual.** Estes objetos existem no banco e estão ausentes do `prisma/schema.prisma` de propósito. Toda migration que gerar `DROP` de qualquer um deles deve ter essas linhas removidas antes de aplicar:
+   - a coluna `search_vector` das tabelas `contracts` e `gazette_acts`;
+   - os índices GIN `contracts_search_vector_idx` e `gazette_acts_search_vector_idx`;
+   - o índice único parcial `contracts_agency_number_sem_pncp_key` (impede dois contratos sem `pncp_id` com o mesmo órgão e o mesmo `number_key`).
+
+   Existem também duas travas (`CHECK`) que o Prisma não enxerga e que não podem ser removidas: `contracts_pncp_ou_documento_check` (todo contrato tem `pncp_id` ou `document_id`) e `source_documents_dados_pessoais_bucket_check` (documento com dados pessoais só no bucket restrito).
+2. **RLS.** Toda tabela nova precisa de RLS ligado (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) na mesma migration que a cria, sem nenhuma política para `anon` ou `authenticated`. O site lê o banco só pelo servidor, com o Prisma. Ao criar tabela, aumente também o `MIN_PUBLIC_TABLES` em `.github/workflows/backup.yml`.
+3. **Busca.** A busca do Portal só indexa atos de interesse público (contratos, licitações, decretos, leis). Em `gazette_acts`, o ato só entra na busca com `is_searchable = true`; o padrão é `false` e a `search_vector` fica vazia nesse caso. Nunca marque como pesquisável ato com dado de saúde ou de pessoa sem interesse público. O texto inteiro da edição (`gazette_editions.full_text`) nunca alimenta a busca.
+
+## Documentos com dados pessoais (decisão de 18/12/2026)
+
+- O documento oficial e público (por exemplo, o Boletim Oficial) fica sempre disponível para download no Portal, inteiro.
+- Se o documento tem dados pessoais, marque `contains_personal_data = true` em `source_documents`. O arquivo fica no bucket privado `documentos-restritos`; o banco recusa outra combinação.
+- O download desses arquivos é feito por uma rota do próprio Portal (`/documentos/[id]`), que lê o bucket privado no servidor e responde com o cabeçalho `X-Robots-Tag: noindex`. O `robots.txt` deve bloquear `/documentos/`, mesmo depois que o site abrir para os buscadores.
+- **Pendente:** a rota `/documentos/[id]` ainda não existe. Ela será criada na etapa das telas. Até lá, nenhum arquivo do bucket privado é servido.
+- A `service_role` só é usada no servidor. Nunca gere link público ou assinado de longa duração para arquivo do bucket privado.
+
+## Documentos baixados à mão
+
+Documentos que uma pessoa baixa entram pela pasta `entrada/` (fora do Git), com uma linha por arquivo na planilha `entrada/MANIFESTO.csv`. O modelo da planilha está em `modelos/manifesto-entrada.csv` e a explicação das colunas em `modelos/LEIA-ME.md`. O script de importação ainda não existe.
