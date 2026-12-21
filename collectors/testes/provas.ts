@@ -6,7 +6,7 @@
 // - as respostas das fontes são as que já estão guardadas em
 //   raw_snapshots (ou um servidor falso neste computador).
 //
-// Precisa de uma carga já feita do IBGE e do SICONFI.
+// Precisa de uma carga já feita do IBGE, do SICONFI e da CGU.
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { prisma } from "../../lib/prisma";
@@ -282,8 +282,15 @@ async function provaSuspeitaParcial(): Promise<void> {
 
 // Servidor falso no lugar da API da CGU. Responde só a setembro de 2026.
 const FAKE_KEY = "chave-falsa-so-para-a-prova-0123456789";
-const cnpjTransfer = (id: number, favorecido: string, tipoFavorecido: string, acao: string, valor: string) => ({
-  mesAno: 202609,
+const cnpjTransfer = (
+  id: number,
+  favorecido: string,
+  tipoFavorecido: string,
+  acao: string,
+  valor: string,
+  mesAno = 202609,
+) => ({
+  mesAno,
   id,
   tipoTransferencia: "Constitucionais e Royalties",
   orgao: { codigo: "-1", descricao: "Sem informação" },
@@ -442,6 +449,273 @@ async function provaCgu(): Promise<void> {
   }
 }
 
+// ---------- Provas 6 e 7: CGU, falha no meio da carga e mês vazio ----------
+
+// Cliente sem intervalo, para falar com o servidor falso deste computador.
+function localHttp(): HttpClient {
+  let requestCount = 0;
+  return {
+    get requestCount() {
+      return requestCount;
+    },
+    async get(url, headers = {}) {
+      requestCount++;
+      const response = await fetch(url, { headers });
+      return {
+        url,
+        status: response.status,
+        contentType: "application/json",
+        body: Buffer.from(await response.arrayBuffer()),
+        fetchedAt: new Date(),
+      };
+    },
+  };
+}
+
+// Servidor falso da CGU com 3 meses de transferências (julho a setembro de
+// 2026). "months" diz o que cada mês devolve; os outros endpoints e meses
+// voltam vazios.
+const TEST_MONTHS = ["202607", "202608", "202609"] as const;
+type TestMonth = (typeof TEST_MONTHS)[number];
+const goodMonth = (month: TestMonth, fpm = "100,00") => [
+  cnpjTransfer(1, "MUNICIPIO DE TESTE", "Administração Pública Municipal", "0045", fpm, Number(month)),
+  cnpjTransfer(2, "MUNICIPIO DE TESTE", "Administração Pública Municipal", "0999", "50,00", Number(month)),
+];
+
+async function withFakeCgu(
+  fn: (months: Record<TestMonth, unknown[]>, prepare: (tx: Db) => Promise<void>) => Promise<void>,
+): Promise<void> {
+  const months = Object.fromEntries(TEST_MONTHS.map((m) => [m, goodMonth(m)])) as Record<TestMonth, unknown[]>;
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const month = url.searchParams.get("mesAno") as TestMonth | null;
+    const isTransfer = url.pathname === "/despesas/transferencias" && url.searchParams.get("pagina") === "1";
+    const body = isTransfer && month && months[month] ? months[month] : [];
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  const realKey = process.env.PORTAL_TRANSPARENCIA_KEY;
+  process.env.PORTAL_TRANSPARENCIA_KEY = FAKE_KEY;
+  // Aponta a fonte para o servidor falso e parte de uma tabela vazia.
+  // Vale só dentro da transação da prova, que é desfeita no fim.
+  const prepare = async (tx: Db) => {
+    const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+    await tx.dataSource.update({ where: { id: source.id }, data: { baseUrl: base, config: {} } });
+    await tx.federalTransfer.deleteMany();
+  };
+  try {
+    await fn(months, prepare);
+  } finally {
+    if (realKey === undefined) delete process.env.PORTAL_TRANSPARENCIA_KEY;
+    else process.env.PORTAL_TRANSPARENCIA_KEY = realKey;
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+const quiet = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    return await fn();
+  } finally {
+    console.log = realLog;
+  }
+};
+
+const rowsOfMonth = (tx: Db, month: string) =>
+  tx.federalTransfer.findMany({
+    where: { externalId: { contains: `:${month}:` } },
+    select: { id: true, externalId: true, amount: true, collectedAt: true },
+    orderBy: { externalId: "asc" },
+  });
+
+const monthsConfig = async (tx: Db): Promise<Record<string, number>> => {
+  const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+  return (source.config as { months?: Record<string, number> }).months ?? {};
+};
+
+async function provaCguFalhaNoMeio(): Promise<void> {
+  console.log("\nPROVA 6 · CGU: carga que falha no meio não deixa dado pela metade (servidor falso, transação desfeita)");
+
+  // 6a. O defeito de 21/12/2026: um valor fora do formato no 3º mês.
+  await withFakeCgu(async (months, prepare) => {
+    await rolledBack(async (tx) => {
+      await prepare(tx);
+      months["202609"] = [cnpjTransfer(1, "MUNICIPIO DE TESTE", "Administração Pública Municipal", "0045", "842782.43", 202609)];
+      const run = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      console.log(`    6a · mensagem da rodada: ${run.message}`);
+      check("6a · valor fora do formato no 3º mês: a rodada falha", run.status === "failed" && (run.message ?? "").includes("fora do formato"));
+      check("6a · nenhuma linha foi gravada, nem as dos 2 meses certos", (await tx.federalTransfer.count()) === 0);
+      check("6a · nenhum mês foi marcado como baixado", Object.keys(await monthsConfig(tx)).length === 0);
+      check("6a · as respostas brutas ficaram guardadas", (await tx.rawSnapshot.count({ where: { runId: run.runId } })) > 0);
+
+      // A fonte "corrige" o valor: a rodada seguinte grava tudo.
+      months["202609"] = goodMonth("202609");
+      const retry = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      check("6a · com o valor certo, a rodada seguinte grava os 3 meses (6 linhas)", retry.status === "success" && (await tx.federalTransfer.count()) === 6);
+    });
+  });
+
+  // 6b. O banco falha no meio da gravação de um mês.
+  await withFakeCgu(async (_months, prepare) => {
+    await rolledBack(async (tx) => {
+      await prepare(tx);
+      // Banco "com defeito": grava as linhas de agosto e falha logo depois.
+      let insertedBeforeFailure = 0;
+      // O defeito acompanha a transação interna que o coletor abre para cada parte.
+      type Nested = { $transaction?: (run: (inner: Db) => Promise<unknown>, options?: unknown) => Promise<unknown> };
+      const withFault = (db: Db): Db =>
+        new Proxy(db, {
+          get(target, prop, receiver) {
+            if (prop === "$transaction") {
+              const nested = (target as Nested).$transaction;
+              if (typeof nested !== "function") return undefined;
+              return (run: (inner: Db) => Promise<unknown>, options?: unknown) =>
+                nested.call(target, (inner) => run(withFault(inner)), options);
+            }
+            if (prop !== "federalTransfer") return Reflect.get(target, prop, receiver);
+            return new Proxy(target.federalTransfer, {
+              get(model, method, modelReceiver) {
+                if (method !== "createMany") return Reflect.get(model, method, modelReceiver);
+                return async (args: Parameters<typeof model.createMany>[0]) => {
+                  const outcome = await model.createMany(args);
+                  if (JSON.stringify(args?.data).includes(":202608:")) {
+                    insertedBeforeFailure = await target.federalTransfer.count({ where: { externalId: { contains: ":202608:" } } });
+                    throw new Error("Falha simulada do banco no meio da gravação de agosto");
+                  }
+                  return outcome;
+                };
+              },
+            });
+          },
+        }) as Db;
+      const faulty = withFault(tx);
+      const run = await quiet(() => runCollector(cgu, OPTIONS, { db: faulty, http: localHttp(), trigger: TEST_TRIGGER }));
+      const [july, august, september] = await Promise.all(TEST_MONTHS.map((m) => rowsOfMonth(tx, m)));
+      console.log(`    6b · mensagem da rodada: ${run.message}`);
+      check("6b · a rodada falha com o erro do banco", run.status === "failed" && (run.message ?? "").includes("Falha simulada"));
+      check("6b · as linhas de agosto chegaram a ser inseridas antes da falha", insertedBeforeFailure === 2, `${insertedBeforeFailure} linhas`);
+      check("6b · agosto foi desfeito inteiro: 0 linhas", august.length === 0, `${august.length} linhas`);
+      check("6b · julho, gravado antes, ficou inteiro (2 linhas)", july.length === 2, `${july.length} linhas`);
+      check("6b · setembro não foi gravado (a carga parou)", september.length === 0);
+      check("6b · nenhum mês foi marcado como baixado", Object.keys(await monthsConfig(tx)).length === 0);
+
+      // Rodada seguinte, com o banco bom: completa sem duplicar julho.
+      const retry = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const julyAfter = await rowsOfMonth(tx, "202607");
+      check(
+        "6b · a rodada seguinte completa a carga (6 linhas) sem duplicar nem alterar julho",
+        retry.status === "success" &&
+          (await tx.federalTransfer.count()) === 6 &&
+          retry.itemsUpserted === 4 &&
+          retry.itemsChanged === 0 &&
+          JSON.stringify(julyAfter) === JSON.stringify(july),
+        `${retry.itemsUpserted} linhas gravadas`,
+      );
+    });
+  });
+}
+
+async function provaCguMesVazio(): Promise<void> {
+  console.log('\nPROVA 7 · CGU: "suspicious" de um mês só, no meio de uma coleta boa (servidor falso, transação desfeita)');
+  await withFakeCgu(async (months, prepare) => {
+    await rolledBack(async (tx) => {
+      await prepare(tx);
+      const first = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const augustBefore = await rowsOfMonth(tx, "202608");
+      const configBefore = await monthsConfig(tx);
+      const sourceBefore = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+      const augustKey = Object.keys(configBefore).find((k) => k.startsWith("transferencias:") && k.endsWith(":202608")) ?? "";
+
+      // Agosto volta vazio; setembro volta com o FPM corrigido. --forcar
+      // faz o coletor pedir de novo os meses que já tem.
+      months["202608"] = [];
+      months["202609"] = goodMonth("202609", "150,00");
+      const second = await quiet(() =>
+        runCollector(cgu, { force: true, simulateEmpty: false }, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }),
+      );
+      console.log(`    mensagem da rodada: ${second.message}`);
+      const logs = await tx.changeLog.findMany({ where: { runId: second.runId } });
+      const sourceAfter = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+      const configAfter = await monthsConfig(tx);
+
+      check("a primeira rodada gravou os 3 meses (6 linhas)", first.status === "success" && (await tx.federalTransfer.count()) === 6);
+      check('a segunda rodada ficou "suspicious"', second.status === "suspicious");
+      check(
+        "a mensagem cita agosto e só agosto",
+        (second.message ?? "").includes("transferências de 202608") && ((second.message ?? "").match(/ de 20\d{4}/g) ?? []).length === 1,
+      );
+      check("as linhas de agosto ficaram idênticas", JSON.stringify(await rowsOfMonth(tx, "202608")) === JSON.stringify(augustBefore) && augustBefore.length === 2);
+      check(
+        "o resto da coleta foi gravado: FPM de setembro corrigido, com 1 ChangeLog (100.00 -> 150.00)",
+        second.itemsChanged === 1 &&
+          logs.length === 1 &&
+          (logs[0].before as { amount?: string })?.amount === "100.00" &&
+          (logs[0].after as { amount?: string })?.amount === "150.00",
+      );
+      check(
+        "a contagem guardada de agosto não mudou (continua 2 registros)",
+        augustKey !== "" && configBefore[augustKey] === 2 && configAfter[augustKey] === 2,
+      );
+      check(
+        "a data do último sucesso da fonte não mudou",
+        sourceAfter.lastSuccessAt?.getTime() === sourceBefore.lastSuccessAt?.getTime(),
+      );
+    });
+  });
+}
+
+// ---------- Prova 8: CGU com --simular-vazio ----------
+
+async function provaCguSimularVazio(): Promise<void> {
+  console.log("\nPROVA 8 · CGU com --simular-vazio, sobre os dados reais (transação desfeita, nenhuma requisição)");
+  // Qualquer tentativa de sair do computador durante esta prova é contada e recusada.
+  const realFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = (() => {
+    networkCalls++;
+    throw new Error("Prova 8: tentativa de acessar a rede");
+  }) as typeof fetch;
+  try {
+    await rolledBack(async (tx) => {
+      const fingerprint = async () =>
+        JSON.stringify(
+          await tx.federalTransfer.findMany({
+            select: { id: true, amount: true, situation: true, beneficiaryCount: true, collectedAt: true },
+            orderBy: { id: "asc" },
+          }),
+        );
+      const before = await fingerprint();
+      const countsBefore = await counts(tx);
+      const sourceBefore = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+
+      // Igual ao comando: pnpm collect --source=cgu --simular-vazio
+      const run = await quiet(() => runCollector(cgu, { force: false, simulateEmpty: true }, { db: tx }));
+      console.log(`    mensagem da rodada: ${run.message}`);
+      const stored = await tx.collectionRun.findUniqueOrThrow({ where: { id: run.runId } });
+      const countsAfter = await counts(tx);
+      const sourceAfter = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+
+      check("havia dados reais da CGU para proteger", countsBefore.transfers > 0, `${countsBefore.transfers} linhas`);
+      check("nenhuma requisição saiu do computador", networkCalls === 0);
+      check('a rodada ficou "suspicious" e marcada como teste', run.status === "suspicious" && stored.trigger === TEST_TRIGGER);
+      check("nenhuma linha de federal_transfers foi criada, alterada ou apagada", (await fingerprint()) === before && run.itemsUpserted === 0);
+      check(
+        "nenhuma resposta bruta nem ChangeLog novo",
+        countsAfter.snapshots === countsBefore.snapshots && countsAfter.changeLogs === countsBefore.changeLogs,
+      );
+      check(
+        "a fonte ficou igual: meses baixados e data do último sucesso",
+        JSON.stringify(sourceAfter.config) === JSON.stringify(sourceBefore.config) &&
+          sourceAfter.lastSuccessAt?.getTime() === sourceBefore.lastSuccessAt?.getTime(),
+      );
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
 // ---------- Execução ----------
 
 async function main(): Promise<void> {
@@ -453,6 +727,9 @@ async function main(): Promise<void> {
   await provaChangeLogSiconfi();
   await provaSuspeitaParcial();
   await provaCgu();
+  await provaCguFalhaNoMeio();
+  await provaCguMesVazio();
+  await provaCguSimularVazio();
 
   const after = await counts(prisma);
   console.log(`\nBanco depois das provas: ${JSON.stringify(after)}`);

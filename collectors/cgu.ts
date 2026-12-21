@@ -13,6 +13,10 @@
 // 3. Convênios: a lista inteira da cidade, a cada rodada.
 // 4. Rodada normal: baixa os meses que faltam e os mais recentes (a fonte
 //    pode corrigir). --forcar baixa tudo de novo.
+// 5. Gravação em duas fases: primeiro TODAS as respostas são lidas e
+//    conferidas, sem gravar nada; só depois cada parte (um mês de um
+//    conjunto, ou os convênios) é gravada, em uma transação própria.
+//    Resposta fora do formato interrompe a coleta antes da primeira linha.
 import { Prisma, type TransferRecipient } from "@prisma/client";
 import { atomic } from "./core/db";
 import type { Collector, CollectorContext, NormalizedResult, RawItem } from "./core/types";
@@ -518,7 +522,11 @@ async function normalizeCgu(ctx: CollectorContext, raw: RawItem[]): Promise<Norm
     parts.set(key, part);
   }
 
-  const done: Record<string, number> = {};
+  // Fase 1: lê e confere TODAS as partes. Nada é gravado aqui. Se uma
+  // resposta estiver fora do formato esperado, a coleta para neste ponto
+  // e nenhuma linha entra na tabela (nem as dos meses que estavam certos).
+  type Prepared = { key: string; meta: CguMeta; municipalityId: string; items: RawItem[]; rows: Row[]; prefix: string; label: string };
+  const prepared: Prepared[] = [];
   for (const [key, { meta, items }] of parts) {
     const municipalityId = municipalityByCode.get(meta.ibge);
     if (!municipalityId) continue;
@@ -540,6 +548,14 @@ async function normalizeCgu(ctx: CollectorContext, raw: RawItem[]): Promise<Norm
       prefix = `cgu:beneficio:${meta.ibge}:${meta.month}:${meta.dataset}`;
       label = `${meta.dataset} de ${meta.month}`;
     }
+    prepared.push({ key, meta, municipalityId, items, rows, prefix, label });
+  }
+
+  // Fase 2: grava. Cada parte entra em uma transação própria (writePart):
+  // ou a parte inteira é gravada, ou nada dela. Se o banco falhar no meio
+  // da carga, ficam só partes inteiras, e a próxima rodada completa o resto.
+  const done: Record<string, number> = {};
+  for (const { key, meta, municipalityId, items, rows, prefix, label } of prepared) {
     const outcome = await writePart(ctx, municipalityId, prefix, rows);
     result.upserted += outcome.upserted;
     result.changed += outcome.changed;

@@ -7,7 +7,9 @@ import type { Prisma } from "@prisma/client";
 export type Db = Prisma.TransactionClient;
 
 // Roda "fn" de forma atômica: ou grava tudo, ou não grava nada.
-// Se "db" já é uma transação, só continua dentro dela.
+// Vale também quando "db" já é uma transação (é o caso das provas): o
+// Prisma abre uma transação interna e, se "fn" falhar, desfaz só ela.
+// Conferido na prova 6 de collectors/testes/provas.ts.
 export async function atomic<T>(db: Db, fn: (tx: Db) => Promise<T>): Promise<T> {
   const client = db as Db & {
     $transaction?: (

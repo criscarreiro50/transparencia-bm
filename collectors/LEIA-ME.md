@@ -60,6 +60,16 @@ Coletor nenhum usa o cliente global do banco: usa sempre `ctx.db`, a
 conexão que o motor entrega. É isso que permite rodar uma coleta inteira
 dentro de uma transação e desfazer tudo no fim, como fazem as provas.
 
+**Carga que falha no meio não deixa dado pela metade.** Cada parte (um
+relatório, um indicador, um mês) é gravada com `atomic` (`core/db.ts`):
+ou a parte inteira entra, ou nada dela. Onde a leitura pode falhar por
+formato, o coletor lê e confere tudo antes de gravar a primeira linha (é
+o caso da CGU).
+
+**O coletor nunca apaga linha.** Apagar linha de qualquer tabela, à mão
+ou por script, só com aprovação da responsável pelo projeto. A única
+exceção é dentro de transação de teste, que é desfeita no fim.
+
 **Ao primeiro bloqueio, pare naquela fonte.** Resposta 403 ou tela de
 verificação antirrobô não se tenta de novo, nem em outra página do mesmo
 site. Registre e avise.
@@ -73,7 +83,7 @@ pnpm collect:provas
 Confere o motor sem gravar nada e sem acessar nenhuma fonte real. Cada
 prova que mexe no banco roda numa transação desfeita no fim, e as
 respostas das fontes são as já guardadas em `raw_snapshots`. Precisa de
-uma carga já feita do IBGE e do SICONFI.
+uma carga já feita do IBGE, do SICONFI e da CGU.
 
 | Prova | O que confere |
 |---|---|
@@ -81,6 +91,9 @@ uma carga já feita do IBGE e do SICONFI.
 | 2 e 3 | Valor que muda gera `change_logs` com o antes e o depois (IBGE e SICONFI) |
 | 4 | Uma parte vazia no meio de uma coleta boa: a rodada fica "suspicious", a parte vazia não é tocada e o resto é gravado |
 | 5 | CGU, com um servidor falso e uma chave falsa: a chave vai só no cabeçalho e não aparece em log, endereço nem resposta guardada; registro de pessoa física é recusado; registros do mesmo mês são somados; valor corrigido gera `change_logs`; o banco recusa quantidade de beneficiados fora dos totais das famílias |
+| 6 | CGU, falha no meio da carga: valor fora do formato no 3º mês não deixa nenhuma linha gravada (nem as dos 2 meses certos); falha do banco no meio de um mês desfaz o mês inteiro e mantém os meses já gravados |
+| 7 | CGU, um mês vazio no meio de uma coleta boa: rodada "suspicious", o mês não é tocado, o resto é gravado e o mês continua marcado para ser baixado de novo |
+| 8 | CGU com `--simular-vazio`: nenhuma requisição sai do computador, rodada "suspicious" de teste, nenhuma linha, resposta guardada ou configuração muda |
 
 Rode depois de mexer no motor ou em um coletor.
 
@@ -300,6 +313,14 @@ exemplo, um por conselho escolar no "Dinheiro Direto na Escola"). O
 coletor soma tudo em uma linha por mês, tipo, órgão, ação e "quem
 recebeu". Nome de entidade não vai para a tabela; fica só na resposta
 guardada.
+
+**Gravação em duas fases.** Primeiro o coletor lê e confere todas as
+respostas, sem gravar nada: valor fora do formato, tipo desconhecido ou
+campo de pessoa interrompem a coleta antes da primeira linha. Só depois
+grava, uma parte por vez (um mês de transferências, um mês de um
+benefício, ou os convênios), cada uma em uma transação própria. Se o
+banco falhar no meio, ficam só partes inteiras; a lista de meses baixados
+não é atualizada e a próxima rodada baixa e completa tudo.
 
 **Só baixa o que falta.** A rodada normal baixa os meses que ainda não
 tem e, de novo, o mês corrente e os 3 anteriores (a fonte pode corrigir).
