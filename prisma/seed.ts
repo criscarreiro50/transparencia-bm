@@ -1,4 +1,4 @@
-// Dados iniciais do portal: municípios e fontes (MVP e Fase 2).
+// Dados iniciais do portal: municípios, órgãos e fontes (MVP e Fase 2).
 // Pode rodar quantas vezes quiser: usa upsert e não duplica nada.
 // Como rodar: pnpm db:seed
 import { prisma } from "../lib/prisma";
@@ -51,7 +51,9 @@ const dataSources: SeedSource[] = [
     baseUrl: "https://pncp.gov.br/api/consulta",
     schedule: "0 */6 * * *",
     accessType: "api",
-    minIntervalSeconds: 1,
+    // O PNCP respondeu 429 (limite) na 8ª consulta com 1,2 s de intervalo
+    // (medição de 21/12/2026). Com 5 s, nenhum bloqueio.
+    minIntervalSeconds: 5,
   },
   {
     slug: "transparencia_federal",
@@ -99,6 +101,33 @@ const dataSources: SeedSource[] = [
   },
 ];
 
+// Órgãos de Barra Mansa (Fase 0, docs/FASE0_RELATORIO.md, seções 2 e 12).
+// CNPJ só com dígitos. "confirmed" = o CNPJ foi visto em DUAS fontes
+// oficiais diferentes. Com uma fonte só, o órgão entra como "confirmação
+// pendente" (cnpjConfirmed = false) e é coletado mesmo assim.
+// Os dois últimos apareceram no PNCP em 21/12/2026, fora da lista da Fase 0.
+type SeedAgency = {
+  cnpj: string;
+  name: string;
+  kind: "prefeitura" | "camara" | "autarquia" | "fundacao" | "fundo";
+  confirmed: boolean;
+  sources: string;
+};
+
+const barraMansaAgencies: SeedAgency[] = [
+  { cnpj: "28695658000184", name: "Município de Barra Mansa (Prefeitura)", kind: "prefeitura", confirmed: true, sources: "PNCP; SICONFI (cadastro de entes); CGU" },
+  { cnpj: "29053402000136", name: "Serviço Autônomo de Água e Esgoto de Barra Mansa (SAAE)", kind: "autarquia", confirmed: true, sources: "PNCP; CGU" },
+  { cnpj: "36507127000149", name: "Fundo Municipal de Saúde de Barra Mansa", kind: "fundo", confirmed: true, sources: "PNCP; CGU" },
+  { cnpj: "10268003000164", name: "Fundo Municipal de Assistência Social de Barra Mansa", kind: "fundo", confirmed: true, sources: "PNCP; CGU" },
+  { cnpj: "29052875000119", name: "Câmara Municipal de Barra Mansa", kind: "camara", confirmed: true, sources: "PNCP; site oficial da Câmara (rodapé)" },
+  { cnpj: "30658272000144", name: "Fundação de Cultura de Barra Mansa", kind: "fundacao", confirmed: false, sources: "PNCP" },
+  { cnpj: "45268662000185", name: "FME-Barra Mansa", kind: "fundo", confirmed: false, sources: "PNCP" },
+  { cnpj: "22824553000100", name: "Fundo Municipal de Conservação Ambiental (FUNCAM)", kind: "fundo", confirmed: false, sources: "PNCP" },
+  { cnpj: "39763685000163", name: "Fundo de Assistência Médica Permanente dos Servidores", kind: "fundo", confirmed: false, sources: "PNCP" },
+  { cnpj: "13206697000101", name: "Fundo de Previdência Social de Barra Mansa", kind: "fundo", confirmed: false, sources: "PNCP" },
+  { cnpj: "45198860000110", name: "Fundo Especial de Iluminação Pública", kind: "fundo", confirmed: false, sources: "PNCP" },
+];
+
 async function main() {
   for (const m of municipalities) {
     await prisma.municipality.upsert({
@@ -134,11 +163,27 @@ async function main() {
     });
   }
 
-  const [cities, sources] = await Promise.all([
+  const barraMansa = await prisma.municipality.findUniqueOrThrow({ where: { slug: "barra-mansa" } });
+  for (const a of barraMansaAgencies) {
+    const data = {
+      municipalityId: barraMansa.id,
+      name: a.name,
+      kind: a.kind,
+      cnpjConfirmed: a.confirmed,
+      cnpjSources: a.sources,
+    };
+    await prisma.agency.upsert({ where: { cnpj: a.cnpj }, update: data, create: { cnpj: a.cnpj, ...data } });
+  }
+
+  const [cities, sources, agencies, pending] = await Promise.all([
     prisma.municipality.count(),
     prisma.dataSource.count(),
+    prisma.agency.count(),
+    prisma.agency.count({ where: { cnpjConfirmed: false } }),
   ]);
-  console.log(`Seed concluído: ${cities} municípios e ${sources} fontes no banco.`);
+  console.log(
+    `Seed concluído: ${cities} municípios, ${sources} fontes e ${agencies} órgãos (${pending} com confirmação pendente) no banco.`,
+  );
 }
 
 main()

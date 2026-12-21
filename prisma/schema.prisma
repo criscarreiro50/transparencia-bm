@@ -1,5 +1,5 @@
 // ============================================================
-// transparencia-bm — Schema Prisma v1.3 (20/12/2026)
+// transparencia-bm — Schema Prisma v1.5 (21/12/2026)
 // Portal "O Dinheiro é Nosso" — começa por Barra Mansa (RJ)
 // Banco: PostgreSQL (Supabase, projeto odinheiroenosso, São Paulo)
 //
@@ -28,12 +28,24 @@
 // 7. Boletim: cada ato diz se entra na busca (padrão: não).
 //
 // Mudança da v1.3: FiscalEntry ganhou "unit" (reais ou percentual).
+// Mudança da v1.4: FederalTransfer ganhou "quem recebeu" e a quantidade
+// de beneficiados.
+//
+// Mudanças da v1.5 (coletor do PNCP):
+// 1. Órgãos: CNPJ confirmado (sim/não) e as fontes da confirmação.
+// 2. Atas de registro de preços em tabela própria (PriceRegistry): no
+//    PNCP a ata não traz fornecedor nem valor.
+// 3. Contrato: ligação opcional com a ata de origem; a situação passou a
+//    ser opcional (o PNCP não informa a situação do contrato).
+// 4. Fornecedor: chave única nova (supplierKey), porque o CPF mascarado
+//    pode ser igual para duas pessoas diferentes.
 //
 // Existem no banco, criados por SQL manual, e NÃO aparecem aqui
 // (lista completa e regras no AGENTS.md, "Regras do banco"):
 // - colunas search_vector e seus índices GIN (contracts, gazette_acts);
 // - índice único parcial contracts_agency_number_sem_pncp_key;
-// - travas (CHECK) em contracts e source_documents.
+// - travas (CHECK) em contracts, source_documents, federal_transfers e
+//   suppliers.
 // ============================================================
 
 generator client {
@@ -388,6 +400,7 @@ model SourceDocument {
 
   procurements       Procurement[]
   procurementRecords ProcurementRecord[]
+  priceRegistries    PriceRegistry[]
   contracts          Contract[]
   contractAmendments ContractAmendment[]
   fiscalEntries      FiscalEntry[]
@@ -464,18 +477,23 @@ model ChangeLog {
 // ============================================================
 
 model Agency {
-  id             String        @id @default(cuid())
-  municipalityId String        @map("municipality_id")
-  municipality   Municipality  @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
-  name           String
-  kind           AgencyKind
-  cnpj           String        @unique
-  contracts      Contract[]
-  procurements   Procurement[]
-  employees      Employee[]
-  fiscalEntries  FiscalEntry[]
-  createdAt      DateTime      @default(now()) @map("created_at")
-  updatedAt      DateTime      @updatedAt @map("updated_at")
+  id              String          @id @default(cuid())
+  municipalityId  String          @map("municipality_id")
+  municipality    Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  name            String
+  kind            AgencyKind
+  cnpj            String          @unique // 14 dígitos, sem pontuação
+  // O CNPJ só é "confirmado" quando duas fontes oficiais diferentes dizem
+  // que ele é deste órgão. false = confirmação pendente (uma fonte só).
+  cnpjConfirmed   Boolean         @default(false) @map("cnpj_confirmed")
+  cnpjSources     String?         @map("cnpj_sources") // em quais fontes o CNPJ foi visto
+  contracts       Contract[]
+  procurements    Procurement[]
+  priceRegistries PriceRegistry[]
+  employees       Employee[]
+  fiscalEntries   FiscalEntry[]
+  createdAt       DateTime        @default(now()) @map("created_at")
+  updatedAt       DateTime        @updatedAt @map("updated_at")
 
   @@index([municipalityId])
   @@map("agencies")
@@ -485,15 +503,28 @@ model Agency {
 // SUPPLIER — fornecedores (globais: o mesmo CNPJ pode atender várias cidades)
 // ============================================================
 
-model Supplier {
-  id        String     @id @default(cuid())
-  document  String     @unique // CNPJ completo ou CPF mascarado como na fonte
-  isCompany Boolean    @default(true) @map("is_company")
-  name      String
-  contracts Contract[]
-  createdAt DateTime   @default(now()) @map("created_at")
-  updatedAt DateTime   @updatedAt @map("updated_at")
+// PESSOA FÍSICA: o PNCP entrega o CPF inteiro. O coletor mascara ANTES de
+// guardar qualquer coisa (***.123.456-**) e o banco recusa "document" com
+// 11 dígitos ou no formato de CPF completo (trava
+// suppliers_sem_cpf_completo_check, criada por SQL).
+// supplierKey (chave única):
+// - empresa: o CNPJ (14 dígitos);
+// - pessoa física: "cpf:" + CPF mascarado + ":" + nome em maiúsculas e sem
+//   acento. O CPF mascarado sozinho pode ser igual para duas pessoas.
+// - identificador que não é CNPJ nem CPF (ex.: estrangeiro): "outro:" +
+//   identificador + ":" + nome.
 
+model Supplier {
+  id          String     @id @default(cuid())
+  supplierKey String     @unique @map("supplier_key") // ver a regra acima
+  document    String // CNPJ (14 dígitos) ou CPF mascarado (***.123.456-**); nunca o CPF completo
+  isCompany   Boolean    @default(true) @map("is_company")
+  name        String
+  contracts   Contract[]
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+
+  @@index([document])
   @@index([name])
   @@map("suppliers")
 }
@@ -517,26 +548,27 @@ model Supplier {
 // registros originais continuam inteiros em ProcurementRecord.
 
 model Procurement {
-  id             String              @id @default(cuid())
-  agencyId       String              @map("agency_id")
-  agency         Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
-  processNumber  String?             @map("process_number") // como veio da fonte
-  processKey     String              @map("process_key") // ver a regra acima
-  number         String
-  modality       String
-  object         String
-  estimatedValue Decimal?            @map("estimated_value") @db.Decimal(14, 2)
-  status         String
-  publishedAt    DateTime?           @map("published_at") @db.Date
-  sourceUrl      String              @map("source_url")
-  collectedAt    DateTime            @map("collected_at")
-  confidence     ConfidenceLevel     @default(automatic)
-  documentId     String?             @map("document_id")
-  document       SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
-  contracts      Contract[]
-  records        ProcurementRecord[]
-  createdAt      DateTime            @default(now()) @map("created_at")
-  updatedAt      DateTime            @updatedAt @map("updated_at")
+  id              String              @id @default(cuid())
+  agencyId        String              @map("agency_id")
+  agency          Agency              @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  processNumber   String?             @map("process_number") // como veio da fonte
+  processKey      String              @map("process_key") // ver a regra acima
+  number          String
+  modality        String
+  object          String
+  estimatedValue  Decimal?            @map("estimated_value") @db.Decimal(14, 2)
+  status          String
+  publishedAt     DateTime?           @map("published_at") @db.Date
+  sourceUrl       String              @map("source_url")
+  collectedAt     DateTime            @map("collected_at")
+  confidence      ConfidenceLevel     @default(automatic)
+  documentId      String?             @map("document_id")
+  document        SourceDocument?     @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  contracts       Contract[]
+  records         ProcurementRecord[]
+  priceRegistries PriceRegistry[]
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
 
   @@unique([agencyId, processKey])
   @@index([agencyId, publishedAt])
@@ -571,6 +603,46 @@ model ProcurementRecord {
 }
 
 // ============================================================
+// PRICE REGISTRY — atas de registro de preços (schema v1.5)
+// ============================================================
+// A ata é um "teto": registra preços para compras futuras e NÃO é gasto.
+// No PNCP a consulta de atas não traz fornecedor nem valor (eles ficam
+// nos itens da licitação), por isso a ata não cabe em Contract.
+// O contrato que nasce de uma ata aponta para ela (Contract.priceRegistryId).
+
+model PriceRegistry {
+  id                String          @id @default(cuid())
+  pncpId            String          @unique @map("pncp_id") // numeroControlePNCPAta
+  agencyId          String          @map("agency_id")
+  agency            Agency          @relation(fields: [agencyId], references: [id], onDelete: Restrict)
+  procurementId     String?         @map("procurement_id") // licitação de origem, quando ela está no banco
+  procurement       Procurement?    @relation(fields: [procurementId], references: [id], onDelete: SetNull)
+  procurementPncpId String?         @map("procurement_pncp_id") // numeroControlePNCPCompra, como informado
+  number            String // número da ata como informado (ex.: "6")
+  year              Int
+  object            String
+  signedAt          DateTime?       @map("signed_at") @db.Date
+  startsAt          DateTime?       @map("starts_at") @db.Date
+  endsAt            DateTime?       @map("ends_at") @db.Date
+  publishedAt       DateTime?       @map("published_at") @db.Date // publicação no PNCP
+  isCancelled       Boolean         @default(false) @map("is_cancelled")
+  cancelledAt       DateTime?       @map("cancelled_at") @db.Date
+  sourceUrl         String          @map("source_url")
+  collectedAt       DateTime        @map("collected_at")
+  recordHash        String          @map("record_hash")
+  confidence        ConfidenceLevel @default(automatic)
+  documentId        String?         @map("document_id")
+  document          SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  contracts         Contract[]
+  createdAt         DateTime        @default(now()) @map("created_at")
+  updatedAt         DateTime        @updatedAt @map("updated_at")
+
+  @@index([agencyId, signedAt])
+  @@index([procurementId])
+  @@map("price_registries")
+}
+
+// ============================================================
 // CONTRACT — contratos firmados
 // ============================================================
 // ATENÇÃO: no banco, esta tabela tem também a coluna "search_vector"
@@ -591,7 +663,7 @@ model ProcurementRecord {
 // numberKey = número do contrato "limpo": sem espaços, sem zeros à
 // esquerda e com o ano ("033/2026" → "33/2026"). Vale para todo contrato.
 //
-// REGRA PARA O COLETOR (a lógica fica para depois): antes de criar um
+// REGRA PARA O COLETOR (implementada em collectors/pncp.ts): antes de criar um
 // contrato vindo do PNCP, procurar um contrato do mesmo órgão com o
 // mesmo numberKey e pncpId vazio. Se existir, é o mesmo contrato:
 // preencher o pncpId NESSE registro e atualizar os dados, sem criar
@@ -604,6 +676,12 @@ model ProcurementRecord {
 //   também vier zerado, valorInicial.
 // Os quatro campos originais ficam guardados em RawSnapshot.
 // Valores que chegam como texto ("5.475,00") são convertidos no coletor.
+//
+// SITUAÇÃO (status): o PNCP NÃO informa a situação do contrato. O coletor
+// deixa o campo vazio e NUNCA deduz "encerrado" pela data: o contrato pode
+// ter sido prorrogado por aditivo ou rescindido. A tela usa endsAt e diz
+// só o fato: "vigência terminada em dd/mm/aaaa". O campo só é preenchido
+// quando uma fonte oficial disser a situação.
 
 model Contract {
   id              String              @id @default(cuid())
@@ -614,18 +692,20 @@ model Contract {
   supplier        Supplier            @relation(fields: [supplierId], references: [id], onDelete: Restrict)
   procurementId   String?             @map("procurement_id")
   procurement     Procurement?        @relation(fields: [procurementId], references: [id], onDelete: SetNull)
+  priceRegistryId String?             @map("price_registry_id") // ata de origem, quando houver
+  priceRegistry   PriceRegistry?      @relation(fields: [priceRegistryId], references: [id], onDelete: SetNull)
   number          String // como veio da fonte
   numberKey       String              @map("number_key") // ver a regra acima
   object          String // + tsvector via migration SQL
   modality        String?
-  isPriceRegistry Boolean             @default(false) @map("is_price_registry") // ata de registro de preços: selo "teto, não é gasto"
+  isPriceRegistry Boolean             @default(false) @map("is_price_registry") // em desuso desde a v1.5: as atas ficam em PriceRegistry
   initialValue    Decimal             @map("initial_value") @db.Decimal(14, 2)
   currentValue    Decimal             @map("current_value") @db.Decimal(14, 2)
   signedAt        DateTime?           @map("signed_at") @db.Date
   publishedAt     DateTime?           @map("published_at") @db.Date // publicação no PNCP (é a data que a API usa no filtro)
   startsAt        DateTime?           @map("starts_at") @db.Date
   endsAt          DateTime?           @map("ends_at") @db.Date
-  status          ContractStatus      @default(active)
+  status          ContractStatus? // vazio = a fonte não informa (ver a regra acima)
   sourceUrl       String              @map("source_url")
   collectedAt     DateTime            @map("collected_at")
   recordHash      String              @map("record_hash")
@@ -639,6 +719,7 @@ model Contract {
   @@index([agencyId, signedAt])
   @@index([agencyId, numberKey])
   @@index([supplierId])
+  @@index([priceRegistryId])
   @@index([status])
   @@map("contracts")
 }

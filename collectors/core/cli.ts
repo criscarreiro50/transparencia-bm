@@ -5,6 +5,7 @@
 import { prisma } from "../../lib/prisma";
 import { cgu } from "../cgu";
 import { ibge } from "../ibge";
+import { pncp } from "../pncp";
 import { siconfi } from "../siconfi";
 import { errorMessage, log } from "./log";
 import { runCollector } from "./runner";
@@ -13,6 +14,7 @@ import type { Collector } from "./types";
 const collectors: Record<string, Collector> = {
   [cgu.sourceSlug]: cgu,
   [ibge.sourceSlug]: ibge,
+  [pncp.sourceSlug]: pncp,
   [siconfi.sourceSlug]: siconfi,
 };
 

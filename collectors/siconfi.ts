@@ -241,6 +241,10 @@ export function deriveRows(annex: string, items: SiconfiItem[]): DerivedRow[] {
   const rows: DerivedRow[] = [];
   for (const item of items) {
     if (item.valor === null || item.valor === undefined) continue; // célula vazia na fonte
+    // Valor que não é número é erro de formato: a coleta para antes de gravar.
+    if (typeof item.valor === "boolean" || !Number.isFinite(Number(item.valor))) {
+      throw new Error(`Valor do SICONFI fora do formato esperado (${JSON.stringify(item.valor)}) em "${item.conta}" / "${item.coluna}" (${annex}).`);
+    }
     const key = accountKey(item);
     const pair: FunctionPair = fn02
       ? (fn02.get(key) ?? { function: null, subfunction: null })
@@ -410,6 +414,7 @@ async function normalizeReport(
   ctx: CollectorContext,
   item: RawItem,
   meta: ReportMeta,
+  rows: DerivedRow[],
 ): Promise<{ upserted: number; changed: number; suspicious: boolean }> {
   const where = {
     municipalityId: meta.municipalityId,
@@ -420,7 +425,6 @@ async function normalizeReport(
     power: meta.power,
   };
   const existing = await ctx.db.fiscalEntry.findMany({ where });
-  const rows = deriveRows(meta.annex, parseItems<SiconfiItem>(item.body, item.url));
 
   // Veio vazio onde já havia dado: não toca em nada.
   if (rows.length === 0 && existing.length > 0) return { upserted: 0, changed: 0, suspicious: true };
@@ -511,10 +515,19 @@ async function normalizeSiconfi(ctx: CollectorContext, raw: RawItem[]): Promise<
   // Uma entrega só é dada como "vista" se todos os anexos dela foram gravados.
   const delivered = new Map<string, { stamp: string; ok: boolean }>();
 
+  // Fase 1: lê e confere TODOS os relatórios. Nada é gravado aqui. Se uma
+  // resposta estiver fora do formato esperado, a coleta para neste ponto e
+  // nenhuma linha entra na tabela (nem as dos relatórios que estavam certos).
+  const prepared: { item: RawItem; meta: ReportMeta; rows: DerivedRow[] }[] = [];
   for (const item of raw) {
     const meta = item.meta as ReportMeta | undefined;
     if (!meta) continue; // extrato de entregas: não vai para fiscal_entries
-    const outcome = await normalizeReport(ctx, item, meta);
+    prepared.push({ item, meta, rows: deriveRows(meta.annex, parseItems<SiconfiItem>(item.body, item.url)) });
+  }
+
+  // Fase 2: grava. Cada relatório (anexo) entra em uma transação própria.
+  for (const { item, meta, rows } of prepared) {
+    const outcome = await normalizeReport(ctx, item, meta, rows);
     result.upserted += outcome.upserted;
     result.changed += outcome.changed;
     const state = delivered.get(meta.deliveryKey) ?? { stamp: meta.deliveryStamp, ok: true };

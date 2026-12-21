@@ -267,25 +267,31 @@ async function fetchIbge(ctx: CollectorContext): Promise<RawItem[]> {
 
 const valueKey = (municipalityId: string, year: number) => `${municipalityId}\u0000${year}`;
 
-async function normalizeIndicator(
-  ctx: CollectorContext,
-  def: IndicatorDef,
-  item: RawItem,
-  values: SourceValue[],
-  municipalityByCode: Map<string, string>,
-): Promise<{ upserted: number; changed: number; suspicious: boolean }> {
-  // Linhas deste indicador, já na unidade final e com 4 casas.
-  const rows: { municipalityId: string; year: number; value: string }[] = [];
+type IndicatorRow = { municipalityId: string; year: number; value: string };
+
+// Linhas de um indicador, já na unidade final e com 4 casas.
+// Só lê e confere: não grava nada.
+function indicatorRows(def: IndicatorDef, values: SourceValue[], municipalityByCode: Map<string, string>): IndicatorRow[] {
+  const rows: IndicatorRow[] = [];
   for (const v of values) {
     if (v.variable !== def.variable) continue;
     const municipalityId = municipalityByCode.get(v.locality);
     if (!municipalityId) continue; // cidade que não está no banco
-    rows.push({
-      municipalityId,
-      year: v.year,
-      value: new Prisma.Decimal(v.value).mul(def.multiplier).toFixed(4),
-    });
+    const value = new Prisma.Decimal(v.value).mul(def.multiplier);
+    if (!value.isFinite()) {
+      throw new Error(`Valor do IBGE fora do formato esperado (${JSON.stringify(v.value)}) no indicador ${def.slug}, ano ${v.year}.`);
+    }
+    rows.push({ municipalityId, year: v.year, value: value.toFixed(4) });
   }
+  return rows;
+}
+
+async function normalizeIndicator(
+  ctx: CollectorContext,
+  def: IndicatorDef,
+  item: RawItem,
+  rows: IndicatorRow[],
+): Promise<{ upserted: number; changed: number; suspicious: boolean }> {
 
   const known = await ctx.db.indicator.findUnique({ where: { slug: def.slug } });
   const existing = known
@@ -314,7 +320,7 @@ async function normalizeIndicator(
 
   const existingByKey = new Map(existing.map((e) => [valueKey(e.municipalityId, e.year), e]));
   const seenKeys = new Set<string>();
-  const toCreate: typeof rows = [];
+  const toCreate: IndicatorRow[] = [];
   const updates: { id: string; value: string }[] = [];
   const changes: Omit<Prisma.ChangeLogCreateManyInput, "runId">[] = [];
   let changed = 0;
@@ -411,16 +417,25 @@ async function normalizeIbge(ctx: CollectorContext, raw: RawItem[]): Promise<Nor
     municipalityByCode.set(m.ibgeCode6, m.id);
   }
 
+  // Fase 1: lê e confere TODAS as respostas. Nada é gravado aqui. Se uma
+  // estiver fora do formato esperado, a coleta para neste ponto e nenhum
+  // indicador é gravado (nem os que estavam certos).
+  const prepared: { def: IndicatorDef; item: RawItem; rows: IndicatorRow[] }[] = [];
   for (const item of raw) {
     const meta = item.meta as IbgeMeta | undefined;
     if (!meta) continue;
     const values = ctx.options.simulateEmpty ? [] : parseResponse(meta.request, item.body, item.url);
     for (const def of INDICATORS.filter((d) => d.request === meta.request)) {
-      const outcome = await normalizeIndicator(ctx, def, item, values, municipalityByCode);
-      result.upserted += outcome.upserted;
-      result.changed += outcome.changed;
-      if (outcome.suspicious) result.suspicious.push(`indicador ${def.slug}`);
+      prepared.push({ def, item, rows: indicatorRows(def, values, municipalityByCode) });
     }
+  }
+
+  // Fase 2: grava. Cada indicador entra em uma transação própria.
+  for (const { def, item, rows } of prepared) {
+    const outcome = await normalizeIndicator(ctx, def, item, rows);
+    result.upserted += outcome.upserted;
+    result.changed += outcome.changed;
+    if (outcome.suspicious) result.suspicious.push(`indicador ${def.slug}`);
   }
 
   // Guarda o modelo do endereço público, para o "Ver no site oficial".

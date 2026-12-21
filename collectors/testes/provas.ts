@@ -6,7 +6,7 @@
 // - as respostas das fontes são as que já estão guardadas em
 //   raw_snapshots (ou um servidor falso neste computador).
 //
-// Precisa de uma carga já feita do IBGE, do SICONFI e da CGU.
+// Precisa de uma carga já feita do IBGE, do SICONFI, da CGU e do PNCP.
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { prisma } from "../../lib/prisma";
@@ -16,6 +16,7 @@ import { createHttpClient, HttpError, type HttpClient } from "../core/http";
 import { redact } from "../core/log";
 import { runCollector, TEST_TRIGGER, type RunSummary } from "../core/runner";
 import { ibge } from "../ibge";
+import { assertSanitized, currentValueOf, maskCpf, numberKeyOf, pncp, processKeyOf } from "../pncp";
 import { siconfi } from "../siconfi";
 
 const OPTIONS = { force: false, simulateEmpty: false };
@@ -73,7 +74,7 @@ function replayHttp(db: Db, overrides: (url: string) => string | null = () => nu
 }
 
 async function counts(db: Db) {
-  const [transfers, fiscal, indicators, values, snapshots, changeLogs, runs] = await Promise.all([
+  const [transfers, fiscal, indicators, values, snapshots, changeLogs, runs, contracts, procurements, records, registries, suppliers, agencies, cities, documents] = await Promise.all([
     db.federalTransfer.count(),
     db.fiscalEntry.count(),
     db.indicator.count(),
@@ -81,8 +82,16 @@ async function counts(db: Db) {
     db.rawSnapshot.count(),
     db.changeLog.count(),
     db.collectionRun.count(),
+    db.contract.count(),
+    db.procurement.count(),
+    db.procurementRecord.count(),
+    db.priceRegistry.count(),
+    db.supplier.count(),
+    db.agency.count(),
+    db.municipality.count(),
+    db.sourceDocument.count(),
   ]);
-  return { transfers, fiscal, indicators, values, snapshots, changeLogs, runs };
+  return { transfers, fiscal, indicators, values, snapshots, changeLogs, runs, contracts, procurements, records, registries, suppliers, agencies, cities, documents };
 }
 
 // ---------- Prova 1: novas tentativas ----------
@@ -716,6 +725,631 @@ async function provaCguSimularVazio(): Promise<void> {
   }
 }
 
+// ---------- Provas 9 a 12: PNCP (servidor falso) ----------
+
+// Órgão e cidade de mentira, criados dentro da transação da prova. Barra
+// Mansa fica desligada dentro da transação, para a prova não tocar nos
+// dados reais nem consultar a "fonte" pelos órgãos de verdade.
+const PNCP_CNPJ = "99999999000199";
+const PNCP_IBGE = "9999999";
+// CPF de exemplo (dígitos verificadores válidos, não é de ninguém conhecido).
+const TEST_CPF = "52998224725";
+const TEST_CPF_MASKED = "***.982.247-**";
+// Outro CPF que, mascarado, fica igual ao primeiro.
+const OTHER_CPF = "00098224700";
+const TEST_USER = "USUARIO DA PROVA";
+
+type FakePncp = {
+  licitacoes: Record<string, unknown>[];
+  atas: Record<string, unknown>[];
+  contratos: Record<string, unknown>[];
+  // Chamado antes de responder; pode esvaziar uma consulta.
+  empty: (path: string) => boolean;
+};
+
+const fakeProcurement = (seq: number, number: string, processo: string, published: string, extra: Record<string, unknown> = {}) => ({
+  numeroControlePNCP: `${PNCP_CNPJ}-1-${String(seq).padStart(6, "0")}/2026`,
+  anoCompra: 2026,
+  sequencialCompra: seq,
+  numeroCompra: number,
+  processo,
+  modalidadeId: 6,
+  modalidadeNome: "Pregão - Eletrônico",
+  objetoCompra: `OBJETO DE TESTE ${seq}`,
+  situacaoCompraNome: "Divulgada no PNCP",
+  valorTotalEstimado: 1000.5,
+  valorTotalHomologado: null,
+  dataPublicacaoPncp: `${published}T10:00:00`,
+  dataAtualizacaoGlobal: `${published}T10:00:00`,
+  orgaoEntidade: { cnpj: PNCP_CNPJ, esferaId: "M", razaoSocial: "ORGAO DA PROVA" },
+  usuarioNome: TEST_USER,
+  ...extra,
+});
+
+const fakeContract = (seq: number, number: string, ni: string, name: string, values: [number, number, number], extra: Record<string, unknown> = {}) => ({
+  numeroControlePNCP: `${PNCP_CNPJ}-2-${String(seq).padStart(6, "0")}/2026`,
+  anoContrato: 2026,
+  sequencialContrato: seq,
+  numeroContratoEmpenho: number,
+  objetoContrato: `CONTRATO DE TESTE ${seq}`,
+  niFornecedor: ni,
+  nomeRazaoSocialFornecedor: name,
+  tipoPessoa: "PE",
+  valorInicial: values[0],
+  valorGlobal: values[1],
+  valorAcumulado: values[2],
+  valorParcela: values[0],
+  dataAssinatura: "2026-08-01",
+  dataVigenciaInicio: "2026-08-01",
+  dataVigenciaFim: "2026-10-31",
+  dataPublicacaoPncp: "2026-08-05T16:00:16",
+  dataAtualizacaoGlobal: "2026-08-05T16:00:17",
+  numeroControlePncpCompra: null,
+  numeroControlePncpAta: null,
+  orgaoEntidade: { cnpj: PNCP_CNPJ, esferaId: "M", razaoSocial: "ORGAO DA PROVA" },
+  usuarioNome: TEST_USER,
+  ...extra,
+});
+
+const ATA_ID = `${PNCP_CNPJ}-1-000006/2026-000001`;
+const freshPncp = (): FakePncp => ({
+  licitacoes: [
+    // O mesmo processo publicado duas vezes, com números diferentes.
+    fakeProcurement(5, "035/2026", "1025/2026", "2026-06-29"),
+    fakeProcurement(6, "27", "00001025/2026", "2026-07-24", { valorTotalHomologado: 900 }),
+    fakeProcurement(7, "001/2026", "200/2026", "2026-03-10", { modalidadeId: 8, modalidadeNome: "Dispensa" }),
+    // Órgão municipal que não está no cadastro: tem de ser avisado e não gravado.
+    fakeProcurement(1, "9/2026", "9/2026", "2026-02-02", {
+      numeroControlePNCP: "88888888000188-1-000001/2026",
+      orgaoEntidade: { cnpj: "88888888000188", esferaId: "M", razaoSocial: "ORGAO FORA DO CADASTRO" },
+    }),
+  ],
+  atas: [
+    {
+      numeroControlePNCPAta: ATA_ID,
+      numeroAtaRegistroPreco: "6",
+      anoAta: 2026,
+      numeroControlePNCPCompra: `${PNCP_CNPJ}-1-000006/2026`,
+      cancelado: false,
+      dataCancelamento: null,
+      dataAssinatura: "2026-07-27",
+      vigenciaInicio: "2026-07-28",
+      vigenciaFim: "2027-07-28",
+      dataPublicacaoPncp: "2026-07-28",
+      dataAtualizacaoGlobal: "2026-07-28",
+      objetoContratacao: "ATA DE TESTE",
+      cnpjOrgao: PNCP_CNPJ,
+      usuario: TEST_USER,
+    },
+  ],
+  contratos: [
+    fakeContract(1, "033", "11222333000181", "EMPRESA DA PROVA LTDA", [100, 0, 150], {
+      numeroControlePncpCompra: `${PNCP_CNPJ}-1-000006/2026`,
+      numeroControlePncpAta: ATA_ID,
+    }),
+    fakeContract(2, "34", TEST_CPF, "FULANA DE TAL DA PROVA", [180, 200, 0], {
+      informacaoComplementar: "Contratada inscrita no CPF 529.982.247-25, conforme o processo.",
+    }),
+    fakeContract(3, "35", OTHER_CPF, "BELTRANO DA PROVA", [50, 0, 0]),
+    fakeContract(4, "36", "11222333000181", "EMPRESA DA PROVA LTDA", [0, 0, 0]),
+  ],
+  empty: () => false,
+});
+
+async function withFakePncp(fn: (state: FakePncp, prepare: (tx: Db) => Promise<{ agencyId: string }>) => Promise<void>): Promise<void> {
+  const state = freshPncp();
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const year = (url.searchParams.get("dataInicial") ?? "").slice(0, 4);
+    let data: Record<string, unknown>[] = [];
+    if (year === "2026" && !state.empty(url.pathname)) {
+      if (url.pathname === "/v1/contratacoes/publicacao" && url.searchParams.get("codigoMunicipioIbge") === PNCP_IBGE) {
+        data = state.licitacoes.filter((r) => String(r.modalidadeId) === url.searchParams.get("codigoModalidadeContratacao"));
+      } else if (url.pathname === "/v1/atas" && url.searchParams.get("cnpj") === PNCP_CNPJ) {
+        data = state.atas;
+      } else if (url.pathname === "/v1/contratos" && url.searchParams.get("cnpjOrgao") === PNCP_CNPJ) {
+        data = state.contratos;
+      }
+    }
+    // Como o PNCP: sem registros, responde 204, sem corpo.
+    if (data.length === 0) {
+      res.writeHead(204).end();
+      return;
+    }
+    res
+      .writeHead(200, { "content-type": "application/json" })
+      .end(JSON.stringify({ data, totalRegistros: data.length, totalPaginas: 1, numeroPagina: 1, paginasRestantes: 0, empty: false }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const prepare = async (tx: Db) => {
+    await tx.municipality.updateMany({ where: { isActive: true }, data: { isActive: false } });
+    const city = await tx.municipality.create({
+      data: { ibgeCode: PNCP_IBGE, ibgeCode6: "999999", slug: "cidade-da-prova", name: "Cidade da Prova", isActive: true },
+    });
+    const agency = await tx.agency.create({
+      data: { municipalityId: city.id, name: "Órgão da Prova", kind: "prefeitura", cnpj: PNCP_CNPJ },
+    });
+    const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+    await tx.dataSource.update({ where: { id: source.id }, data: { baseUrl: base, config: {} } });
+    return { agencyId: agency.id };
+  };
+  try {
+    await fn(state, prepare);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+const pncpRows = async (tx: Db, agencyId: string) => {
+  const [procurements, registries, contracts] = await Promise.all([
+    tx.procurement.findMany({ where: { agencyId }, include: { records: { orderBy: { pncpId: "asc" } } }, orderBy: { processKey: "asc" } }),
+    tx.priceRegistry.findMany({ where: { agencyId } }),
+    tx.contract.findMany({ where: { agencyId }, include: { supplier: true }, orderBy: { numberKey: "asc" } }),
+  ]);
+  return { procurements, registries, contracts };
+};
+
+// Banco "com defeito": grava as atas pedidas e falha logo depois.
+// O defeito acompanha a transação interna que o coletor abre para cada lote.
+function faultyRegistryDb(db: Db, onInsert: () => Promise<void>): Db {
+  type Nested = { $transaction?: (run: (inner: Db) => Promise<unknown>, options?: unknown) => Promise<unknown> };
+  const wrap = (target: Db): Db =>
+    new Proxy(target, {
+      get(t, prop, receiver) {
+        if (prop === "$transaction") {
+          const nested = (t as Nested).$transaction;
+          if (typeof nested !== "function") return undefined;
+          return (run: (inner: Db) => Promise<unknown>, options?: unknown) => nested.call(t, (inner) => run(wrap(inner)), options);
+        }
+        if (prop !== "priceRegistry") return Reflect.get(t, prop, receiver);
+        return new Proxy(t.priceRegistry, {
+          get(model, method, modelReceiver) {
+            if (method !== "createMany") return Reflect.get(model, method, modelReceiver);
+            return async (args: Parameters<typeof model.createMany>[0]) => {
+              await model.createMany(args);
+              await onInsert();
+              throw new Error("Falha simulada do banco no meio da gravação das atas");
+            };
+          },
+        });
+      },
+    }) as Db;
+  return wrap(db);
+}
+
+async function provaPncp(): Promise<void> {
+  console.log("\nPROVA 9 · PNCP: CPF e usuário fora de tudo, processo repetido, valores, ata e 2ª rodada (servidor falso, transação desfeita)");
+  check('número do contrato: "033/2026" e "33" (ano 2026) viram "33/2026"', numberKeyOf("033/2026", 2026) === "33/2026" && numberKeyOf(" 33 ", 2026) === "33/2026");
+  check(
+    'processo: "00001025/2026" e "1025/2026" têm a mesma chave; processo vazio ou só com zeros não junta nada',
+    processKeyOf("00001025/2026", 2026, "x") === "1025/2026" &&
+      processKeyOf("1025/2026", 2026, "x") === "1025/2026" &&
+      processKeyOf(null, 2026, "x") === "pncp:x" &&
+      processKeyOf("000/2026", 2026, "y") === "pncp:y",
+  );
+  check(
+    "valor atual: acumulado; se zerado, global; se zerado, inicial",
+    currentValueOf("150.00", "0.00", "100.00").source === "acumulado" &&
+      currentValueOf("0.00", "200.00", "180.00").value === "200.00" &&
+      currentValueOf(null, "0.00", "50.00").source === "inicial" &&
+      currentValueOf("0.00", "0.00", "0.00").source === "nenhum",
+  );
+  check("máscara do CPF: só os 6 dígitos do meio ficam (***.123.456-**)", maskCpf("00012345699") === "***.123.456-**");
+  let leaked = false;
+  try {
+    assertSanitized({ data: [{ niFornecedor: TEST_CPF }] }, "prova");
+  } catch {
+    leaked = true;
+  }
+  check("a segunda trava interrompe a coleta se um CPF completo sobrar", leaked);
+
+  await withFakePncp(async (state, prepare) => {
+    const realLog = console.log;
+    const logged: string[] = [];
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      console.log = (...args: unknown[]) => {
+        logged.push(args.join(" "));
+      };
+      let first: RunSummary, second: RunSummary, third: RunSummary;
+      try {
+        first = await runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER });
+        second = await runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER });
+        // A "fonte" corrige o valor acumulado do contrato 033.
+        state.contratos[0] = { ...state.contratos[0], valorAcumulado: 175, dataAtualizacaoGlobal: "2026-09-01T09:00:00" };
+        third = await runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER });
+      } finally {
+        console.log = realLog;
+      }
+      const { procurements, registries, contracts } = await pncpRows(tx, agencyId);
+      const runIds = [first.runId, second.runId, third.runId];
+      const snapshots = await tx.rawSnapshot.findMany({ where: { runId: { in: runIds } } });
+      const suppliers = await tx.supplier.findMany({ where: { contracts: { some: { agencyId } } }, orderBy: { supplierKey: "asc" } });
+      const runs = await tx.collectionRun.findMany({ where: { id: { in: runIds } } });
+      const everything = JSON.stringify([procurements, registries, contracts, suppliers, snapshots, runs]) + logged.join("\n");
+      const stored = JSON.stringify(snapshots);
+
+      check("a primeira rodada terminou com sucesso", first.status === "success", first.message ?? "");
+      check(
+        "o CPF completo não aparece em log, resposta guardada nem tabela",
+        !everything.includes(TEST_CPF) && !everything.includes(OTHER_CPF) && !everything.includes("529.982.247-25"),
+      );
+      check("o que fica guardado na resposta bruta é o CPF mascarado", stored.includes(TEST_CPF_MASKED) && stored.includes("CPF ***.982.247-**"));
+      check("o nome do usuário que publicou não aparece em lugar nenhum", !everything.includes(TEST_USER) && !/"usuario/i.test(stored));
+      check(
+        "o log diz quantos CPFs foram mascarados e quantos campos de usuário saíram",
+        logged.some((l) => l.includes("3 CPF(s) mascarado(s)") && l.includes("9 campo(s) de usuário")),
+      );
+
+      const natal = procurements.find((p) => p.processKey === "1025/2026");
+      check("3 registros de licitação viraram 2 licitações", procurements.length === 2 && procurements.reduce((n, p) => n + p.records.length, 0) === 3);
+      check(
+        'o processo 1025/2026 é UMA licitação com 2 registros ("035/2026" e "27")',
+        natal?.records.length === 2 && natal.records.map((r) => r.number).join(",") === "035/2026,27",
+      );
+      check('a licitação mostra os dados do registro publicado por último ("27")', natal?.number === "27" && natal.processNumber === "00001025/2026");
+      check(
+        "o órgão fora do cadastro foi avisado e não gravado",
+        logged.some((l) => l.includes("88888888000188")) && !JSON.stringify(procurements).includes("88888888000188"),
+      );
+
+      const ata = registries[0];
+      check("a ata 6/2026 foi gravada e ligada à licitação do processo 1025/2026", registries.length === 1 && ata.number === "6" && ata.procurementId === natal?.id);
+      check("o endereço público da ata segue o modelo conferido", ata?.sourceUrl === `https://pncp.gov.br/app/atas/${PNCP_CNPJ}/2026/6/1`);
+
+      const byKey = new Map(contracts.map((c) => [c.numberKey, c]));
+      const c33 = byKey.get("33/2026");
+      check("4 contratos gravados", contracts.length === 4);
+      check(
+        "contrato 033: ligado à licitação e à ata, com a modalidade da licitação",
+        c33?.procurementId === natal?.id && c33?.priceRegistryId === ata?.id && c33?.modality === "Pregão - Eletrônico",
+      );
+      check(
+        "valores: 175.00 (acumulado, já corrigido), 200.00 (global), 50.00 (inicial) e 0.00",
+        c33?.currentValue.toFixed(2) === "175.00" &&
+          c33.initialValue.toFixed(2) === "100.00" &&
+          byKey.get("34/2026")?.currentValue.toFixed(2) === "200.00" &&
+          byKey.get("35/2026")?.currentValue.toFixed(2) === "50.00" &&
+          byKey.get("36/2026")?.currentValue.toFixed(2) === "0.00",
+      );
+      check('nenhum contrato tem situação: o coletor não afirma "ativo" nem "encerrado"', contracts.every((c) => c.status === null));
+      check("a data do fim da vigência fica guardada, para a tela dizer só o fato", c33?.endsAt?.toISOString().slice(0, 10) === "2026-10-31");
+      check(
+        "3 fornecedores: 1 empresa (CNPJ) e 2 pessoas com o MESMO CPF mascarado, sem se misturar",
+        suppliers.length === 3 &&
+          suppliers.filter((s) => s.isCompany && s.document === "11222333000181").length === 1 &&
+          suppliers.filter((s) => !s.isCompany && s.document === TEST_CPF_MASKED).length === 2,
+      );
+      check(
+        "segunda rodada: nada novo (0 gravados, 0 alterados, 0 respostas brutas novas)",
+        second.status === "success" && second.itemsUpserted === 0 && second.itemsChanged === 0 && second.snapshotsSaved === 0,
+        `${second.itemsUpserted} gravados, ${second.snapshotsSaved} respostas`,
+      );
+      const logs = await tx.changeLog.findMany({ where: { runId: third.runId } });
+      console.log(`    change_logs da 3ª rodada: ${JSON.stringify(logs.map((l) => ({ entity: l.entity, before: l.before, after: l.after })))}`);
+      check(
+        "valor corrigido na fonte gera 1 ChangeLog (150.00 -> 175.00)",
+        third.itemsChanged === 1 &&
+          logs.length === 1 &&
+          logs[0].entity === "contracts" &&
+          (logs[0].before as { currentValue?: string })?.currentValue === "150.00" &&
+          (logs[0].after as { currentValue?: string })?.currentValue === "175.00",
+      );
+
+      // Trava do banco: fornecedor com CPF completo é recusado.
+      let refused = 0;
+      for (const document of [TEST_CPF, "529.982.247-25"]) {
+        try {
+          await tx.$executeRaw`SAVEPOINT trava_cpf`;
+          await tx.supplier.create({ data: { supplierKey: `prova:${document}`, document, isCompany: false, name: "PROVA" } });
+        } catch {
+          refused++;
+          await tx.$executeRaw`ROLLBACK TO SAVEPOINT trava_cpf`;
+        }
+      }
+      check("o banco recusa fornecedor com CPF completo (com ou sem pontuação)", refused === 2);
+    });
+  });
+}
+
+async function provaPncpFalhaNoMeio(): Promise<void> {
+  console.log("\nPROVA 10 · PNCP: carga que falha no meio não deixa dado pela metade (servidor falso, transação desfeita)");
+
+  // 10a. Um valor fora do formato no último contrato.
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      const good = state.contratos[3];
+      state.contratos[3] = { ...good, valorInicial: "1.234,56" };
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      console.log(`    10a · mensagem da rodada: ${run.message}`);
+      const rows = await pncpRows(tx, agencyId);
+      check("10a · valor fora do formato em 1 contrato: a rodada falha", run.status === "failed" && (run.message ?? "").includes("fora do formato"));
+      check(
+        "10a · nada foi gravado: nem licitações, nem atas, nem os contratos certos",
+        rows.procurements.length + rows.registries.length + rows.contracts.length === 0,
+      );
+      check("10a · as respostas brutas ficaram guardadas", (await tx.rawSnapshot.count({ where: { runId: run.runId } })) > 0);
+      state.contratos[3] = good;
+      const retry = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const after = await pncpRows(tx, agencyId);
+      check(
+        "10a · com o valor certo, a rodada seguinte grava tudo (2 licitações, 1 ata, 4 contratos)",
+        retry.status === "success" && after.procurements.length === 2 && after.registries.length === 1 && after.contracts.length === 4,
+      );
+    });
+  });
+
+  // 10b. O banco falha no meio da gravação do lote das atas.
+  await withFakePncp(async (_state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      let insertedBeforeFailure = 0;
+      const faulty = faultyRegistryDb(tx, async () => {
+        insertedBeforeFailure = await tx.priceRegistry.count({ where: { agencyId } });
+      });
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: faulty, http: localHttp(), trigger: TEST_TRIGGER }));
+      console.log(`    10b · mensagem da rodada: ${run.message}`);
+      const rows = await pncpRows(tx, agencyId);
+      const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      check("10b · a rodada falha com o erro do banco", run.status === "failed" && (run.message ?? "").includes("Falha simulada"));
+      check("10b · a ata chegou a ser inserida antes da falha", insertedBeforeFailure === 1, `${insertedBeforeFailure} linha`);
+      check("10b · o lote das atas foi desfeito inteiro: 0 atas", rows.registries.length === 0);
+      check(
+        "10b · o lote das licitações, gravado antes, ficou inteiro (2 licitações, 3 registros)",
+        rows.procurements.length === 2 && rows.procurements.reduce((n, p) => n + p.records.length, 0) === 3,
+      );
+      check("10b · os contratos não foram gravados (a carga parou)", rows.contracts.length === 0);
+      check("10b · nenhuma parte foi marcada como baixada", Object.keys((source.config as { parts?: object }).parts ?? {}).length === 0);
+
+      const before = JSON.stringify(rows.procurements);
+      const retry = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const after = await pncpRows(tx, agencyId);
+      check(
+        "10b · a rodada seguinte completa a carga sem duplicar nem alterar as licitações",
+        retry.status === "success" &&
+          JSON.stringify(after.procurements) === before &&
+          after.registries.length === 1 &&
+          after.contracts.length === 4 &&
+          retry.itemsUpserted === 5,
+        `${retry.itemsUpserted} linhas gravadas`,
+      );
+    });
+  });
+}
+
+async function provaPncpSuspeita(): Promise<void> {
+  console.log('\nPROVA 11 · PNCP: "suspicious" de uma parte só e --simular-vazio (transação desfeita)');
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      const first = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const before = await pncpRows(tx, agencyId);
+      const sourceBefore = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      const partKey = `contratos:${PNCP_CNPJ}:2026`;
+      const partsBefore = (sourceBefore.config as { parts: Record<string, number> }).parts;
+
+      // Os contratos voltam vazios; uma licitação volta com o valor corrigido.
+      state.empty = (path) => path === "/v1/contratos";
+      state.licitacoes[2] = { ...state.licitacoes[2], valorTotalEstimado: 2000 };
+      const second = await quiet(() =>
+        runCollector(pncp, { force: true, simulateEmpty: false }, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }),
+      );
+      console.log(`    mensagem da rodada: ${second.message}`);
+      const after = await pncpRows(tx, agencyId);
+      const sourceAfter = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      const logs = await tx.changeLog.findMany({ where: { runId: second.runId } });
+
+      check("a primeira rodada gravou os 4 contratos", first.status === "success" && before.contracts.length === 4);
+      check('a segunda rodada ficou "suspicious"', second.status === "suspicious");
+      check(
+        "a mensagem cita os contratos de 2026 e só eles",
+        (second.message ?? "").includes("contratos de 2026") && ((second.message ?? "").match(/ de 20\d{2} /g) ?? []).length === 1,
+      );
+      check("os 4 contratos ficaram idênticos", JSON.stringify(after.contracts) === JSON.stringify(before.contracts));
+      check("nenhum contrato foi dado como sumido da fonte", !logs.some((l) => l.changeType === "removed_from_source"));
+      check(
+        "o resto da coleta foi gravado: licitação corrigida, com 1 ChangeLog (1000.50 -> 2000.00)",
+        second.itemsChanged === 1 &&
+          logs.length === 1 &&
+          logs[0].entity === "procurement_records" &&
+          (logs[0].before as { estimatedValue?: string })?.estimatedValue === "1000.50" &&
+          (logs[0].after as { estimatedValue?: string })?.estimatedValue === "2000.00",
+      );
+      check(
+        "a contagem guardada dos contratos de 2026 não mudou (continua 4)",
+        partsBefore[partKey] === 4 && (sourceAfter.config as { parts: Record<string, number> }).parts[partKey] === 4,
+      );
+      check("a data do último sucesso da fonte não mudou", sourceAfter.lastSuccessAt?.getTime() === sourceBefore.lastSuccessAt?.getTime());
+    });
+  });
+
+  // --simular-vazio sobre os dados reais: nenhuma requisição, nada muda.
+  const realFetch = globalThis.fetch;
+  let networkCalls = 0;
+  globalThis.fetch = (() => {
+    networkCalls++;
+    throw new Error("Prova 11: tentativa de acessar a rede");
+  }) as typeof fetch;
+  try {
+    await rolledBack(async (tx) => {
+      const fingerprint = async () =>
+        JSON.stringify([
+          await tx.contract.findMany({ select: { id: true, currentValue: true, recordHash: true, collectedAt: true }, orderBy: { id: "asc" } }),
+          await tx.procurementRecord.count(),
+          await tx.priceRegistry.count(),
+          await tx.supplier.count(),
+        ]);
+      const before = await fingerprint();
+      const countsBefore = await counts(tx);
+      const sourceBefore = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      // Igual ao comando: pnpm collect --source=pncp --simular-vazio
+      const run = await quiet(() => runCollector(pncp, { force: false, simulateEmpty: true }, { db: tx }));
+      console.log(`    --simular-vazio · mensagem da rodada: ${run.message}`);
+      const stored = await tx.collectionRun.findUniqueOrThrow({ where: { id: run.runId } });
+      const countsAfter = await counts(tx);
+      const sourceAfter = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      check("--simular-vazio · havia dados reais do PNCP para proteger", countsBefore.contracts > 0, `${countsBefore.contracts} contratos`);
+      check("--simular-vazio · nenhuma requisição saiu do computador", networkCalls === 0);
+      check('--simular-vazio · a rodada ficou "suspicious" e marcada como teste', run.status === "suspicious" && stored.trigger === TEST_TRIGGER);
+      check("--simular-vazio · nenhuma linha criada, alterada ou apagada", (await fingerprint()) === before && run.itemsUpserted === 0);
+      check(
+        "--simular-vazio · nenhuma resposta bruta nem ChangeLog novo; a fonte ficou igual",
+        countsAfter.snapshots === countsBefore.snapshots &&
+          countsAfter.changeLogs === countsBefore.changeLogs &&
+          JSON.stringify(sourceAfter.config) === JSON.stringify(sourceBefore.config) &&
+          sourceAfter.lastSuccessAt?.getTime() === sourceBefore.lastSuccessAt?.getTime(),
+      );
+    });
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+async function provaPncpBoletim(): Promise<void> {
+  console.log("\nPROVA 12 · PNCP: contrato que veio do Boletim é completado, não duplicado (servidor falso, transação desfeita)");
+  await withFakePncp(async (_state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      // Um contrato "033/2026" que entrou só pelo Boletim: sem pncpId, com documento.
+      const document = await tx.sourceDocument.create({
+        data: {
+          title: "Boletim de teste",
+          sourcePageUrl: "https://exemplo.invalid/boletim",
+          storagePath: `prova/boletim-${Date.now()}.pdf`,
+          mimeType: "application/pdf",
+          sizeBytes: 1,
+          sha256: "0".repeat(64),
+          containsPersonalData: true,
+          collectedAt: new Date(),
+          obtainedByKind: "person",
+          obtainedByName: "prova",
+        },
+      });
+      const supplier = await tx.supplier.create({ data: { supplierKey: "11222333000181", document: "11222333000181", name: "EMPRESA DA PROVA LTDA" } });
+      const fromBoletim = await tx.contract.create({
+        data: {
+          agencyId,
+          supplierId: supplier.id,
+          number: "033/2026",
+          numberKey: numberKeyOf("033/2026", 2026),
+          object: "Extrato publicado no Boletim",
+          initialValue: "100.00",
+          currentValue: "100.00",
+          sourceUrl: "https://exemplo.invalid/boletim",
+          collectedAt: new Date(),
+          recordHash: "boletim",
+          confidence: "extracted_from_document",
+          documentId: document.id,
+        },
+      });
+
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: localHttp(), trigger: TEST_TRIGGER }));
+      const contracts = await tx.contract.findMany({ where: { agencyId } });
+      const merged = await tx.contract.findUniqueOrThrow({ where: { id: fromBoletim.id } });
+      const logs = await tx.changeLog.findMany({ where: { runId: run.runId, entity: "contracts" } });
+      console.log(`    change_logs: ${JSON.stringify(logs.map((l) => ({ before: l.before, after: l.after })))}`);
+      check("a rodada terminou com sucesso", run.status === "success", run.message ?? "");
+      check("continuam 4 contratos: o do Boletim não foi duplicado", contracts.length === 4, `${contracts.length} contratos`);
+      check("o MESMO registro ganhou o identificador do PNCP", merged.pncpId === `${PNCP_CNPJ}-2-000001/2026`);
+      check("o documento do Boletim continua ligado a ele", merged.documentId === document.id);
+      check("os dados passaram a ser os do PNCP (valor atual 150.00)", merged.currentValue.toFixed(2) === "150.00" && merged.recordHash !== "boletim");
+      check(
+        "a junção ficou registrada em 1 ChangeLog (sem PNCP -> com PNCP)",
+        logs.length === 1 &&
+          (logs[0].before as { pncpId?: unknown })?.pncpId === null &&
+          (logs[0].after as { pncpId?: unknown })?.pncpId === merged.pncpId,
+      );
+
+      // Trava do banco: contrato sem PNCP e sem documento é recusado.
+      let refused = false;
+      try {
+        await tx.$executeRaw`SAVEPOINT trava_contrato`;
+        await tx.contract.update({ where: { id: merged.id }, data: { pncpId: null, documentId: null } });
+      } catch {
+        refused = true;
+        await tx.$executeRaw`ROLLBACK TO SAVEPOINT trava_contrato`;
+      }
+      check("o banco continua recusando contrato sem PNCP e sem documento", refused);
+    });
+  });
+}
+
+// ---------- Prova 13: SICONFI e IBGE, erro de formato não grava nada ----------
+
+async function provaFormatoSiconfiIbge(): Promise<void> {
+  console.log("\nPROVA 13 · SICONFI e IBGE: erro de formato no meio da carga não grava nada (transação desfeita)");
+
+  // SICONFI: o RREO do 4º bimestre de 2026 é "reenviado" e o ÚLTIMO anexo
+  // (Anexo 03) vem com um valor que não é número. O Anexo 02, lido antes,
+  // tem um valor diferente do banco: se ele fosse gravado, a prova veria.
+  await rolledBack(async (tx) => {
+    const row = await tx.fiscalEntry.findFirstOrThrow({
+      where: {
+        year: 2026,
+        period: 4,
+        reportType: "rreo",
+        annex: "RREO-Anexo 02",
+        accountName: "Desporto e Lazer",
+        columnName: { startsWith: "DOTAÇÃO ATUALIZADA" },
+        municipality: { slug: "barra-mansa" },
+      },
+      include: { municipality: true },
+    });
+    const real = row.amount.toFixed(2);
+    await tx.fiscalEntry.update({ where: { id: row.id }, data: { amount: "1.00" } });
+    const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "siconfi" } });
+    const config = source.config as { deliveries: Record<string, string> };
+    const deliveryKey = `${row.municipality.ibgeCode}:rreo:2026:4`;
+    const { [deliveryKey]: forgotten, ...deliveries } = config.deliveries;
+    await tx.dataSource.update({ where: { id: source.id }, data: { config: { ...config, deliveries } } });
+
+    const snapshot = await tx.rawSnapshot.findFirstOrThrow({
+      where: { externalId: `siconfi:${deliveryKey}:RREO-Anexo 03` },
+      orderBy: { collectedAt: "desc" },
+    });
+    const payload = snapshot.payload as { items: { valor: unknown }[] };
+    const broken = JSON.stringify({
+      ...payload,
+      items: payload.items.map((item, i) => (i === 0 ? { ...item, valor: "1.234,56" } : item)),
+    });
+    const http = replayHttp(tx, (url) => (url === snapshot.url ? broken : null));
+    const run = await quiet(() => runCollector(siconfi, OPTIONS, { db: tx, http, trigger: TEST_TRIGGER }));
+    console.log(`    SICONFI · mensagem da rodada: ${run.message}`);
+    const after = await tx.fiscalEntry.findUniqueOrThrow({ where: { id: row.id } });
+    const sourceAfter = await tx.dataSource.findUniqueOrThrow({ where: { slug: "siconfi" } });
+    check("SICONFI · valor que não é número no 3º anexo: a rodada falha", run.status === "failed" && (run.message ?? "").includes("fora do formato"));
+    check("SICONFI · o Anexo 02, lido antes, NÃO foi gravado (o valor trocado continua 1.00)", after.amount.toFixed(2) === "1.00", after.amount.toFixed(2));
+    check(
+      "SICONFI · nenhum ChangeLog e a entrega não foi marcada como vista",
+      (await tx.changeLog.count({ where: { runId: run.runId } })) === 0 &&
+        forgotten !== undefined &&
+        (sourceAfter.config as { deliveries: Record<string, string> }).deliveries[deliveryKey] === undefined,
+    );
+    // A "fonte" volta a responder certo (a resposta original do Anexo 03).
+    const fixed = replayHttp(tx, (url) => (url === snapshot.url ? JSON.stringify(payload) : null));
+    const retry = await quiet(() => runCollector(siconfi, OPTIONS, { db: tx, http: fixed, trigger: TEST_TRIGGER }));
+    const rewritten = (await tx.fiscalEntry.findUniqueOrThrow({ where: { id: row.id } })).amount.toFixed(2);
+    check("SICONFI · com a resposta certa, a rodada seguinte grava e o valor volta ao da fonte", retry.status === "success" && rewritten === real, rewritten);
+  });
+
+  // IBGE: a última consulta (PIB per capita) vem fora do formato.
+  await rolledBack(async (tx) => {
+    const row = await tx.indicatorValue.findFirstOrThrow({
+      where: { year: 2026, indicator: { slug: "populacao_estimada" }, municipality: { slug: "barra-mansa" } },
+    });
+    await tx.indicatorValue.update({ where: { id: row.id }, data: { value: "999" } });
+    const http = replayHttp(tx, (url) => (url.includes("/pesquisas/38/") ? '{"erro":"fora do formato"}' : null));
+    const run = await quiet(() => runCollector(ibge, OPTIONS, { db: tx, http, trigger: TEST_TRIGGER }));
+    console.log(`    IBGE · mensagem da rodada: ${run.message}`);
+    const after = await tx.indicatorValue.findUniqueOrThrow({ where: { id: row.id } });
+    check("IBGE · resposta fora do formato na última consulta: a rodada falha", run.status === "failed" && (run.message ?? "").includes("fora do formato"));
+    check("IBGE · a população, lida antes, NÃO foi gravada (o valor trocado continua 999)", after.value.toFixed(4) === "999.0000", after.value.toFixed(4));
+    check("IBGE · nenhum ChangeLog", (await tx.changeLog.count({ where: { runId: run.runId } })) === 0);
+  });
+}
+
 // ---------- Execução ----------
 
 async function main(): Promise<void> {
@@ -730,6 +1364,11 @@ async function main(): Promise<void> {
   await provaCguFalhaNoMeio();
   await provaCguMesVazio();
   await provaCguSimularVazio();
+  await provaPncp();
+  await provaPncpFalhaNoMeio();
+  await provaPncpSuspeita();
+  await provaPncpBoletim();
+  await provaFormatoSiconfiIbge();
 
   const after = await counts(prisma);
   console.log(`\nBanco depois das provas: ${JSON.stringify(after)}`);

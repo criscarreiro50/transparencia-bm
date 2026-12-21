@@ -8,11 +8,12 @@ Programas que buscam os dados nas fontes oficiais e gravam no banco.
 pnpm collect --source=siconfi
 pnpm collect --source=ibge
 pnpm collect --source=transparencia_federal
+pnpm collect --source=pncp
 ```
 
 | Opção | O que faz |
 |---|---|
-| `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi`, `ibge` e `transparencia_federal` (CGU) |
+| `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi`, `ibge`, `transparencia_federal` (CGU) e `pncp` |
 | `--forcar` | Baixa tudo de novo, mesmo que a fonte não indique novidade |
 | `--simular-vazio` | Só para teste: usa respostas vazias, sem acessar a fonte |
 
@@ -60,11 +61,16 @@ Coletor nenhum usa o cliente global do banco: usa sempre `ctx.db`, a
 conexão que o motor entrega. É isso que permite rodar uma coleta inteira
 dentro de uma transação e desfazer tudo no fim, como fazem as provas.
 
-**Carga que falha no meio não deixa dado pela metade.** Cada parte (um
-relatório, um indicador, um mês) é gravada com `atomic` (`core/db.ts`):
-ou a parte inteira entra, ou nada dela. Onde a leitura pode falhar por
-formato, o coletor lê e confere tudo antes de gravar a primeira linha (é
-o caso da CGU).
+**Carga que falha no meio não deixa dado pela metade.** Todos os
+coletores gravam em duas fases:
+
+1. leem e conferem TODAS as respostas, sem gravar nada. Resposta ou valor
+   fora do formato interrompe a coleta aqui, antes da primeira linha;
+2. gravam cada parte (um relatório, um indicador, um mês, um lote) com
+   `atomic` (`core/db.ts`): ou a parte inteira entra, ou nada dela.
+
+Se o banco falhar no meio da gravação, ficam só partes inteiras, e a
+rodada seguinte completa o resto.
 
 **O coletor nunca apaga linha.** Apagar linha de qualquer tabela, à mão
 ou por script, só com aprovação da responsável pelo projeto. A única
@@ -82,8 +88,9 @@ pnpm collect:provas
 
 Confere o motor sem gravar nada e sem acessar nenhuma fonte real. Cada
 prova que mexe no banco roda numa transação desfeita no fim, e as
-respostas das fontes são as já guardadas em `raw_snapshots`. Precisa de
-uma carga já feita do IBGE, do SICONFI e da CGU.
+respostas das fontes são as já guardadas em `raw_snapshots` ou vêm de um
+servidor falso neste computador. Precisa de uma carga já feita do IBGE,
+do SICONFI, da CGU e do PNCP.
 
 | Prova | O que confere |
 |---|---|
@@ -94,6 +101,11 @@ uma carga já feita do IBGE, do SICONFI e da CGU.
 | 6 | CGU, falha no meio da carga: valor fora do formato no 3º mês não deixa nenhuma linha gravada (nem as dos 2 meses certos); falha do banco no meio de um mês desfaz o mês inteiro e mantém os meses já gravados |
 | 7 | CGU, um mês vazio no meio de uma coleta boa: rodada "suspicious", o mês não é tocado, o resto é gravado e o mês continua marcado para ser baixado de novo |
 | 8 | CGU com `--simular-vazio`: nenhuma requisição sai do computador, rodada "suspicious" de teste, nenhuma linha, resposta guardada ou configuração muda |
+| 9 | PNCP, com um servidor falso: o CPF inteiro e o nome do usuário não aparecem em log, resposta guardada nem tabela; dois registros do mesmo processo viram uma licitação; a ata é ligada à licitação e o contrato às duas; valor atual pelo acumulado, global ou inicial; nenhum contrato recebe situação; duas pessoas com o mesmo CPF mascarado não se misturam; a segunda rodada não grava nada; valor corrigido gera `change_logs`; o banco recusa fornecedor com CPF inteiro |
+| 10 | PNCP, falha no meio da carga: valor fora do formato em um contrato não deixa nada gravado (nem licitações, nem atas); falha do banco no lote das atas desfaz o lote e mantém as licitações já gravadas |
+| 11 | PNCP, contratos vazios no meio de uma coleta boa: rodada "suspicious", contratos intactos e o resto gravado. E `--simular-vazio` sobre os dados reais: nenhuma requisição, nada muda |
+| 12 | PNCP: contrato que entrou só pelo Boletim (sem `pncp_id`) é completado quando aparece no PNCP, sem criar outro; o documento continua ligado |
+| 13 | SICONFI e IBGE: resposta ou valor fora do formato no meio da carga não grava nada, nem o que foi lido antes |
 
 Rode depois de mexer no motor ou em um coletor.
 
@@ -408,3 +420,175 @@ Barra Mansa: `.../localidades/3300407-barra-mansa`, conferido no
 navegador em 21/12/2026. O site responde com verificação humana a
 programas, então o endereço **não é conferido pelo coletor**: cada cidade
 nova precisa ser conferida à mão.
+
+## PNCP (`pncp.ts`)
+
+Fonte: API de consulta do Portal Nacional de Contratações Públicas,
+`https://pncp.gov.br/api/consulta`, sem chave.
+
+Intervalo entre acessos: **5 segundos** (`min_interval_seconds`). Na
+medição de 21/12/2026 o PNCP respondeu 429 (limite) na 8ª consulta feita
+com 1,2 segundo de intervalo; com 5 segundos, nenhum bloqueio. Se vier
+429, o motor espera e tenta de novo; se vier 403, a coleta para.
+
+### Dados pessoais: mascarar ANTES de guardar
+
+O PNCP entrega o **CPF inteiro** do fornecedor pessoa física e o **nome
+do usuário** que publicou cada registro. Antes de guardar qualquer coisa
+(tabela, log ou resposta bruta), o coletor:
+
+- troca o CPF por `***.123.456-**` (ficam só os 6 dígitos do meio). Vale
+  para o campo do fornecedor e para CPF escrito dentro de um texto
+  (objeto, informação complementar);
+- retira os campos de usuário (`usuarioNome`, `usuario`).
+
+Consequências:
+
+- **A resposta bruta guardada em `raw_snapshots` é a versão já
+  mascarada**, e o SHA-256 dela é calculado sobre essa versão. Ele não é
+  igual ao SHA-256 da resposta original do PNCP.
+- O campo que diz "pessoa física ou jurídica" (`tipoPessoa`) não serve:
+  veio igual para todos. O coletor decide pelo tamanho do identificador
+  (14 dígitos = CNPJ; 11 = CPF).
+- Depois de mascarar, uma segunda conferência procura CPF inteiro e campo
+  de usuário. Se achar, a coleta para sem guardar nada.
+- O banco também recusa fornecedor com CPF inteiro (trava
+  `suppliers_sem_cpf_completo_check`).
+
+De pessoa física ficam só o nome e o CPF mascarado, como o PRD pede.
+
+### O que é coletado
+
+Órgãos cadastrados em `agencies` das cidades ativas (hoje, os 11 de Barra
+Mansa), de 2023 em diante:
+
+| O que | Endpoint | Como é pedido | Filtro de data da API |
+|---|---|---|---|
+| Licitações | `/v1/contratacoes/publicacao` | por cidade, ano e modalidade (a API exige a modalidade; são 14) | publicação no PNCP |
+| Atas de registro de preços | `/v1/atas` | por órgão e ano | **vigência** da ata |
+| Contratos | `/v1/contratos` | por órgão e ano | publicação no PNCP |
+
+- Cada consulta cobre um ano. Sem registros, o PNCP responde 204, sem
+  corpo; fica guardado `{"data":[]}`.
+- As licitações vêm pela cidade inteira. Só são gravadas as dos órgãos
+  cadastrados. Órgão municipal fora do cadastro aparece no log como
+  aviso, para ser avaliado.
+- Como as atas são filtradas pela vigência, a mesma ata aparece em mais
+  de um ano (e atas assinadas em 2022 que valiam em 2023 também vêm). O
+  coletor junta pelo identificador.
+- Rodada normal: baixa o ano corrente, o anterior e o que nunca foi
+  baixado. `--forcar` baixa tudo. O que já foi baixado fica em
+  `data_sources.config.parts`.
+
+Ficam de fora, por enquanto: os itens de cada licitação (e, com eles, o
+vencedor e o valor de cada ata), os termos aditivos, os anexos (PDFs) e
+anos anteriores a 2023.
+
+### Documentos (PDFs): só o link
+
+Nesta etapa nenhum PDF é baixado nem listado. Os anexos de cada registro
+aparecem na página pública dele, que é o "Ver no site oficial". Motivo:
+são milhares de arquivos (estimativa de 3 a 10 GB, para 1 GB de Storage
+no plano Free) e listar os anexos pede uma consulta por registro.
+
+### Regra de cada tabela
+
+**Licitação (`procurements` e `procurement_records`).** Cada registro do
+PNCP vira uma linha em `procurement_records`. Registros do mesmo órgão
+com o mesmo processo são UMA licitação (`procurements`).
+
+| Campo | Regra |
+|---|---|
+| `process_key` | Número do processo sem espaços, sem zeros à esquerda e com o ano: "00001025/2026" e "1025/2026" viram "1025/2026". Se o processo não traz o ano, entra o ano da compra. Processo vazio, sem dígito ou só com zeros: `pncp:` + identificador, e o registro vira a sua própria licitação |
+| `number`, `modality`, `object`, `status`, `estimated_value`, `published_at`, `source_url` de `procurements` | Vêm do registro publicado por último (no empate de data, o de maior identificador) |
+| `status` | Texto da situação da compra no PNCP (`situacaoCompraNome`), como veio |
+| `estimated_value`, `homologated_value` | `valorTotalEstimado` e `valorTotalHomologado`. Vazio na fonte fica vazio |
+
+A regra do processo pode juntar o que não devia (dois processos
+diferentes com o mesmo número no mesmo órgão). Os registros originais
+continuam inteiros em `procurement_records`.
+
+**Ata (`price_registries`).** A ata é um teto de preços, não é gasto. A
+consulta do PNCP não traz fornecedor nem valor da ata.
+
+| Campo | Regra |
+|---|---|
+| `pncp_id` | `numeroControlePNCPAta` |
+| `procurement_id` | Licitação de origem, achada pelo `numeroControlePNCPCompra`. Vazio se essa licitação não está no banco (por exemplo, anterior a 2023) |
+| `signed_at`, `starts_at`, `ends_at`, `published_at` | `dataAssinatura`, `vigenciaInicio`, `vigenciaFim`, `dataPublicacaoPncp` |
+| `is_cancelled`, `cancelled_at` | `cancelado`, `dataCancelamento` |
+
+**Contrato (`contracts`).**
+
+| Campo | Regra |
+|---|---|
+| `pncp_id` | `numeroControlePNCP` |
+| `number` | `numeroContratoEmpenho`, como veio (ex.: "35") |
+| `number_key` | Número sem espaços, sem zeros à esquerda e com o ano. O PNCP manda o número sem o ano: entra o `anoContrato` ("35" de 2026 vira "35/2026") |
+| `initial_value` | `valorInicial` |
+| `current_value` | `valorAcumulado`; se zerado, `valorGlobal`; se zerado, `valorInicial`. Os quatro campos originais ficam na resposta bruta |
+| `signed_at`, `published_at`, `starts_at`, `ends_at` | `dataAssinatura`, `dataPublicacaoPncp`, `dataVigenciaInicio`, `dataVigenciaFim` |
+| `procurement_id` | Licitação de origem (`numeroControlePncpCompra`), se estiver no banco |
+| `price_registry_id` | Ata de origem (`numeroControlePncpAta`), se estiver no banco |
+| `modality` | A modalidade da licitação de origem; vazio se não há ligação |
+| `status` | **Sempre vazio.** Ver abaixo |
+| `is_price_registry` | Sempre `false` (em desuso: as atas têm tabela própria) |
+| `record_hash` | SHA-256 do registro (já mascarado). Serve para pular o que não mudou |
+
+**Situação do contrato: o coletor não afirma nada.** O PNCP não informa
+se o contrato está ativo, encerrado ou rescindido. O coletor deixa
+`status` vazio e **nunca** deduz "encerrado" pela data: o contrato pode
+ter sido prorrogado por um aditivo que ainda não coletamos, ou
+rescindido antes do fim. A tela deve usar `ends_at` e dizer só o fato:
+"vigência terminada em dd/mm/aaaa" (ou "vigência até dd/mm/aaaa").
+`status` só será preenchido quando uma fonte oficial disser a situação.
+
+**Contrato que veio do Boletim.** Antes de criar um contrato, o coletor
+procura um contrato do mesmo órgão, com o mesmo `number_key` e sem
+`pncp_id`. Se achar exatamente um, é o mesmo contrato: esse registro
+recebe o `pncp_id` e os dados do PNCP, o documento do Boletim continua
+ligado a ele e a junção fica em `change_logs`. Se houver mais de um
+candidato, nada é juntado e o log avisa.
+
+**Fornecedor (`suppliers`).**
+
+| Campo | Regra |
+|---|---|
+| `document` | CNPJ com 14 dígitos, ou CPF mascarado. Nunca o CPF inteiro |
+| `supplier_key` (chave única) | Empresa: o CNPJ. Pessoa física: `cpf:` + CPF mascarado + `:` + nome em maiúsculas e sem acento (duas pessoas diferentes podem ter o mesmo CPF mascarado). Identificador que não é CNPJ nem CPF: `outro:` + identificador + `:` + nome |
+| `name` | O nome que veio no contrato atualizado por último |
+
+**Órgãos (`agencies`).** Vêm do seed, não do coletor. `cnpj_confirmed`
+diz se o CNPJ foi visto em duas fontes oficiais diferentes;
+`cnpj_sources` diz quais. Órgão com confirmação pendente é coletado do
+mesmo jeito.
+
+### Gravação em duas fases e o que muda
+
+Primeiro o coletor lê e confere todas as respostas, sem gravar nada.
+Valor que não é número, data fora do formato ou identificador estranho
+interrompem a coleta antes da primeira linha. Depois grava em lotes, cada
+um em uma transação própria, nesta ordem: licitações (por órgão e ano),
+atas (por órgão e ano) e contratos (por órgão e ano de publicação).
+
+`change_logs` registra: valor estimado ou homologado de um registro de
+licitação; cancelamento ou fim da vigência de uma ata; valor inicial,
+valor atual ou fim da vigência de um contrato. Contrato ou registro de
+licitação que some da fonte ganha "removed_from_source" e não é apagado.
+Para as atas essa conferência não é feita, porque elas são filtradas
+pela vigência.
+
+Uma consulta que volta vazia onde antes veio dado deixa a rodada
+"suspicious". Como o coletor só acrescenta e atualiza, nada é tocado.
+
+### "Ver no site oficial"
+
+Cada registro tem a sua página pública, guardada em `source_url`:
+
+- licitação: `https://pncp.gov.br/app/editais/<cnpj>/<ano>/<sequencial>`
+- contrato: `https://pncp.gov.br/app/contratos/<cnpj>/<ano>/<sequencial>`
+- ata: `https://pncp.gov.br/app/atas/<cnpj>/<ano>/<sequencial da compra>/<sequencial da ata>`
+
+Os três modelos foram conferidos no navegador em 21/12/2026 (edital
+2026/6 e ata 2026/6/1 da Fundação de Cultura; contrato 2026/33 da
+Prefeitura). A consulta exata à API fica em `raw_snapshots.url`.
