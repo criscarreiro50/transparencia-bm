@@ -10,8 +10,10 @@
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { prisma } from "../../lib/prisma";
+import { cgu, parseBrl, recipientOf } from "../cgu";
 import type { Db } from "../core/db";
 import { createHttpClient, HttpError, type HttpClient } from "../core/http";
+import { redact } from "../core/log";
 import { runCollector, TEST_TRIGGER, type RunSummary } from "../core/runner";
 import { ibge } from "../ibge";
 import { siconfi } from "../siconfi";
@@ -71,7 +73,8 @@ function replayHttp(db: Db, overrides: (url: string) => string | null = () => nu
 }
 
 async function counts(db: Db) {
-  const [fiscal, indicators, values, snapshots, changeLogs, runs] = await Promise.all([
+  const [transfers, fiscal, indicators, values, snapshots, changeLogs, runs] = await Promise.all([
+    db.federalTransfer.count(),
     db.fiscalEntry.count(),
     db.indicator.count(),
     db.indicatorValue.count(),
@@ -79,7 +82,7 @@ async function counts(db: Db) {
     db.changeLog.count(),
     db.collectionRun.count(),
   ]);
-  return { fiscal, indicators, values, snapshots, changeLogs, runs };
+  return { transfers, fiscal, indicators, values, snapshots, changeLogs, runs };
 }
 
 // ---------- Prova 1: novas tentativas ----------
@@ -275,6 +278,170 @@ async function provaSuspeitaParcial(): Promise<void> {
   });
 }
 
+// ---------- Prova 5: CGU (chave, trava de pessoa física, soma, mudança) ----------
+
+// Servidor falso no lugar da API da CGU. Responde só a setembro de 2026.
+const FAKE_KEY = "chave-falsa-so-para-a-prova-0123456789";
+const cnpjTransfer = (id: number, favorecido: string, tipoFavorecido: string, acao: string, valor: string) => ({
+  mesAno: 202609,
+  id,
+  tipoTransferencia: "Constitucionais e Royalties",
+  orgao: { codigo: "-1", descricao: "Sem informação" },
+  tipoFavorecido,
+  favorecido: { codigo: "11.111.111/0001-11", descricao: favorecido },
+  acao: { codigo: acao, descricao: `ACAO DE TESTE ${acao}` },
+  modalidadeAplicacaoDespesa: { codigo: "40", descricao: "Transferências a Municípios" },
+  valor,
+});
+
+async function provaCgu(): Promise<void> {
+  console.log("\nPROVA 5 · CGU: chave fora de log e de resposta guardada, trava de pessoa física (servidor falso, transação desfeita)");
+  const state = { fpm: "100,00", keysSeen: new Set<string>(), paths: new Set<string>() };
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    state.keysSeen.add(String(req.headers["chave-api-dados"] ?? ""));
+    state.paths.add(url.pathname);
+    let body: unknown = [];
+    const month = url.searchParams.get("mesAno");
+    if (url.pathname === "/despesas/transferencias" && month === "202609" && url.searchParams.get("pagina") === "1") {
+      body = [
+        cnpjTransfer(1, "MUNICIPIO DE TESTE", "Administração Pública Municipal", "0045", state.fpm),
+        cnpjTransfer(2, "CONSELHO ESCOLAR A", "Entidades Sem Fins Lucrativos", "0515", "1.000,50"),
+        cnpjTransfer(3, "CONSELHO ESCOLAR B", "Entidades Sem Fins Lucrativos", "0515", "2.000,25"),
+        // Registro de pessoa física: tem de ser recusado.
+        {
+          ...cnpjTransfer(4, "FULANO DE TAL DA PROVA", "Pessoa Física", "0515", "999,99"),
+          favorecido: { codigo: "***.123.456-**", descricao: "FULANO DE TAL DA PROVA" },
+        },
+      ];
+    } else if (url.pathname === "/bpc-por-municipio" && month === "202609") {
+      body = [
+        {
+          id: 1,
+          dataReferencia: "2026-09-01",
+          municipio: { codigoIBGE: url.searchParams.get("codigoIbge"), nomeIBGE: "TESTE", uf: { sigla: "RJ", nome: "RIO DE JANEIRO" } },
+          tipo: { id: 5, descricao: "BPC", descricaoDetalhada: "Benefício de Prestação Continuada" },
+          valor: 500.5,
+          quantidadeBeneficiados: 7,
+        },
+      ];
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+
+  // Cliente sem intervalo (a "fonte" é este computador), que manda os cabeçalhos de verdade.
+  const directHttp = (): HttpClient => {
+    let requestCount = 0;
+    return {
+      get requestCount() {
+        return requestCount;
+      },
+      async get(url, headers = {}) {
+        requestCount++;
+        const response = await fetch(url, { headers });
+        return {
+          url,
+          status: response.status,
+          contentType: "application/json",
+          body: Buffer.from(await response.arrayBuffer()),
+          fetchedAt: new Date(),
+        };
+      },
+    };
+  };
+
+  check('valor negativo da fonte ("- 842.782,43") é lido como -842782.43', parseBrl("- 842.782,43").toFixed(2) === "-842782.43");
+  let badValue = false;
+  try {
+    parseBrl("842782.43");
+  } catch {
+    badValue = true;
+  }
+  check("valor em formato desconhecido é recusado, não adivinhado", badValue);
+  check(
+    'quem recebeu: Fundo Municipal de Saúde é governo municipal; órgão desconhecido fica "other"',
+    recipientOf("Administração Pública", "MU", "FUNDO MUNICIPAL DE SAUDE") === "municipal_government" &&
+      recipientOf("Administração Pública", "41", "QUALQUER NOME") === "municipal_government" &&
+      recipientOf("Administração Pública", "MU", "UNIVERSIDADE DE TESTE") === "other" &&
+      recipientOf("Pessoa Física", "40", "FULANO") === "other",
+  );
+
+  const realKey = process.env.PORTAL_TRANSPARENCIA_KEY;
+  const realLog = console.log;
+  const logged: string[] = [];
+  process.env.PORTAL_TRANSPARENCIA_KEY = FAKE_KEY;
+  console.log = (...args: unknown[]) => {
+    logged.push(args.join(" "));
+  };
+  try {
+    await rolledBack(async (tx) => {
+      const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "transparencia_federal" } });
+      await tx.dataSource.update({ where: { id: source.id }, data: { baseUrl: base, config: {} } });
+      // A prova parte de uma tabela vazia, para não misturar com os dados
+      // reais. Vale só dentro desta transação, que é desfeita no fim.
+      await tx.federalTransfer.deleteMany();
+      const prefix = { externalId: { contains: ":202609:" }, sourceUrl: { startsWith: base } };
+
+      const first = await runCollector(cgu, OPTIONS, { db: tx, http: directHttp(), trigger: TEST_TRIGGER });
+      const rows = await tx.federalTransfer.findMany({ where: prefix, orderBy: { externalId: "asc" } });
+      const snapshots = await tx.rawSnapshot.findMany({ where: { runId: first.runId } });
+      const stored = JSON.stringify(snapshots) + JSON.stringify(rows);
+
+      // Segunda rodada: a "fonte" corrige o valor do FPM.
+      state.fpm = "150,00";
+      const second = await runCollector(cgu, OPTIONS, { db: tx, http: directHttp(), trigger: TEST_TRIGGER });
+      const logs = await tx.changeLog.findMany({ where: { runId: second.runId } });
+      const pddeRow = rows.find((r) => r.externalId.includes(":0515:"));
+      const bpcRow = rows.find((r) => r.kind === "beneficio_social");
+
+      console.log = realLog;
+      check("a chave foi enviada no cabeçalho em todas as consultas", state.keysSeen.size === 1 && state.keysSeen.has(FAKE_KEY));
+      check("só os 4 endpoints permitidos foram consultados", [...state.paths].sort().join(",") === "/bpc-por-municipio,/convenios,/despesas/transferencias,/novo-bolsa-familia-por-municipio");
+      check("a chave não aparece em nenhuma linha de log", logged.length > 0 && !logged.some((l) => l.includes(FAKE_KEY)), `${logged.length} linhas`);
+      check("a chave não aparece em resposta guardada, endereço ou linha gravada", !stored.includes(FAKE_KEY));
+      check("o filtro de log esconde a chave se ela aparecer num erro", !redact(`erro com ${FAKE_KEY} no meio`).includes(FAKE_KEY));
+      check("o registro de pessoa física foi recusado e não ficou guardado", !stored.includes("FULANO") && !stored.includes("123.456") && logged.some((l) => l.includes("recusado")));
+      check("3 linhas gravadas: FPM, soma dos 2 conselhos e total do BPC", first.status === "success" && rows.length === 3, `${rows.length} linhas`);
+      check(
+        "os 2 conselhos escolares viraram 1 linha somada (3000.75), marcada como entidade",
+        pddeRow?.amount.toFixed(2) === "3000.75" && pddeRow.recipientKind === "entity" && pddeRow.kind === "constitucional",
+      );
+      check("nome de entidade não vai para a tabela", !JSON.stringify(rows).includes("CONSELHO ESCOLAR"));
+      check(
+        "BPC: total do mês, 7 beneficiados, quem recebeu = famílias",
+        bpcRow?.amount.toFixed(2) === "500.50" && bpcRow.beneficiaryCount === 7 && bpcRow.recipientKind === "families",
+      );
+      console.log(`    change_logs da 2ª rodada: ${JSON.stringify(logs.map((l) => ({ type: l.changeType, before: l.before, after: l.after })))}`);
+      check(
+        "valor corrigido na fonte gera 1 ChangeLog (100.00 -> 150.00)",
+        second.status === "success" &&
+          second.itemsChanged === 1 &&
+          logs.length === 1 &&
+          (logs[0].before as { amount?: string })?.amount === "100.00" &&
+          (logs[0].after as { amount?: string })?.amount === "150.00",
+      );
+
+      // Trava do banco: quantidade de beneficiados só com "famílias".
+      let refused = false;
+      try {
+        await tx.$executeRaw`SAVEPOINT trava`;
+        await tx.federalTransfer.update({ where: { id: rows.find((r) => r.externalId.includes(":0045:"))!.id }, data: { beneficiaryCount: 5 } });
+      } catch {
+        refused = true;
+        await tx.$executeRaw`ROLLBACK TO SAVEPOINT trava`;
+      }
+      check("o banco recusa quantidade de beneficiados em repasse que não é para famílias", refused);
+    });
+  } finally {
+    console.log = realLog;
+    if (realKey === undefined) delete process.env.PORTAL_TRANSPARENCIA_KEY;
+    else process.env.PORTAL_TRANSPARENCIA_KEY = realKey;
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
 // ---------- Execução ----------
 
 async function main(): Promise<void> {
@@ -285,6 +452,7 @@ async function main(): Promise<void> {
   await provaChangeLogIbge();
   await provaChangeLogSiconfi();
   await provaSuspeitaParcial();
+  await provaCgu();
 
   const after = await counts(prisma);
   console.log(`\nBanco depois das provas: ${JSON.stringify(after)}`);

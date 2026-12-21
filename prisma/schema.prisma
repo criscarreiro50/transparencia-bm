@@ -181,6 +181,15 @@ enum HighlightStatus {
   archived
 }
 
+// Quem recebeu o dinheiro de um repasse federal (schema v1.4).
+// REGRA: "repasses à Prefeitura" soma só municipal_government.
+enum TransferRecipient {
+  municipal_government // prefeitura e fundos municipais (saúde, assistência social...)
+  entity // entidades sem fins lucrativos da cidade (conselhos escolares, hospitais filantrópicos)
+  families // pago direto às famílias (só totais do mês; nunca dado por pessoa)
+  other // tipo de favorecido que o coletor não reconheceu: revisar
+}
+
 // Selo de confiança exibido ao lado de cada número
 enum ConfidenceLevel {
   automatic // veio de API ou de planilha/CSV
@@ -705,28 +714,39 @@ model FiscalEntry {
 
 // ============================================================
 // FEDERAL TRANSFER — repasses da União ao município
+// Regras de cada campo: collectors/LEIA-ME.md (seção CGU).
+// - kind: constitucional | legal_voluntaria | convenio | beneficio_social.
+//   Toda soma filtra por kind e por recipientKind. Convênio nunca entra
+//   em soma de repasses (valor acumulado, pode repetir o repasse mensal).
+// - beneficiaryCount: só nos totais mensais pagos às famílias. O banco
+//   recusa o campo preenchido com outro recipientKind (CHECK manual
+//   federal_transfers_beneficiarios_so_familias_check).
+// - PROIBIDO gravar beneficiário pessoa física: só totais por município.
 // ============================================================
 
 model FederalTransfer {
-  id             String          @id @default(cuid())
-  municipalityId String          @map("municipality_id")
-  municipality   Municipality    @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
-  externalId     String          @unique @map("external_id")
-  kind           String
-  program        String
-  originAgency   String          @map("origin_agency")
-  amount         Decimal         @db.Decimal(14, 2)
-  referenceAt    DateTime        @map("reference_at") @db.Date
-  situation      String?
-  sourceUrl      String          @map("source_url")
-  collectedAt    DateTime        @map("collected_at")
-  confidence     ConfidenceLevel @default(automatic)
-  documentId     String?         @map("document_id")
-  document       SourceDocument? @relation(fields: [documentId], references: [id], onDelete: SetNull)
-  createdAt      DateTime        @default(now()) @map("created_at")
-  updatedAt      DateTime        @updatedAt @map("updated_at")
+  id               String            @id @default(cuid())
+  municipalityId   String            @map("municipality_id")
+  municipality     Municipality      @relation(fields: [municipalityId], references: [id], onDelete: Restrict)
+  externalId       String            @unique @map("external_id")
+  kind             String
+  program          String
+  originAgency     String            @map("origin_agency")
+  amount           Decimal           @db.Decimal(14, 2)
+  recipientKind    TransferRecipient @map("recipient_kind")
+  beneficiaryCount Int?              @map("beneficiary_count")
+  referenceAt      DateTime          @map("reference_at") @db.Date
+  situation        String?
+  sourceUrl        String            @map("source_url")
+  collectedAt      DateTime          @map("collected_at")
+  confidence       ConfidenceLevel   @default(automatic)
+  documentId       String?           @map("document_id")
+  document         SourceDocument?   @relation(fields: [documentId], references: [id], onDelete: SetNull)
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
 
   @@index([municipalityId, referenceAt])
+  @@index([municipalityId, kind, recipientKind])
   @@map("federal_transfers")
 }
 

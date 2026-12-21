@@ -59,7 +59,9 @@ const dataSources: SeedSource[] = [
     baseUrl: "https://api.portaldatransparencia.gov.br/api-de-dados/",
     schedule: "0 6 * * *",
     accessType: "api",
-    minIntervalSeconds: 1,
+    // A CGU limita as requisições por minuto e o número oficial não foi
+    // localizado: 2 s (30 por minuto) fica bem abaixo de qualquer limite citado.
+    minIntervalSeconds: 2,
   },
   // ---- Fase 2 (testadas na Fase 0, em 18/12/2026) ----
   {

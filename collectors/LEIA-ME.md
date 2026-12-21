@@ -7,11 +7,12 @@ Programas que buscam os dados nas fontes oficiais e gravam no banco.
 ```
 pnpm collect --source=siconfi
 pnpm collect --source=ibge
+pnpm collect --source=transparencia_federal
 ```
 
 | Opção | O que faz |
 |---|---|
-| `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi` e `ibge` |
+| `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi`, `ibge` e `transparencia_federal` (CGU) |
 | `--forcar` | Baixa tudo de novo, mesmo que a fonte não indique novidade |
 | `--simular-vazio` | Só para teste: usa respostas vazias, sem acessar a fonte |
 
@@ -79,6 +80,7 @@ uma carga já feita do IBGE e do SICONFI.
 | 1 | Novas tentativas: fonte que falha 2 vezes e responde; fonte sempre fora do ar (desiste depois de 2, 4 e 8 s); erro 404 não é repetido |
 | 2 e 3 | Valor que muda gera `change_logs` com o antes e o depois (IBGE e SICONFI) |
 | 4 | Uma parte vazia no meio de uma coleta boa: a rodada fica "suspicious", a parte vazia não é tocada e o resto é gravado |
+| 5 | CGU, com um servidor falso e uma chave falsa: a chave vai só no cabeçalho e não aparece em log, endereço nem resposta guardada; registro de pessoa física é recusado; registros do mesmo mês são somados; valor corrigido gera `change_logs`; o banco recusa quantidade de beneficiados fora dos totais das famílias |
 
 Rode depois de mexer no motor ou em um coletor.
 
@@ -244,5 +246,144 @@ pela sigla do estado em minúsculas e `{slug}` pelo `slug` da cidade.
 
 O IBGE Cidades responde com verificação antirrobô a programas, então esse
 endereço **não é conferido pelo coletor**: precisa ser conferido à mão,
-no navegador, para cada cidade nova. O `source_url` de cada valor serve como segundo link, "dados
-desta consulta".
+no navegador, para cada cidade nova. As 4 cidades de hoje (Barra Mansa,
+Volta Redonda, Resende e Barra do Piraí) foram conferidas no navegador em
+20/12/2026 e abrem. O `source_url` de cada valor serve como segundo link,
+"dados desta consulta".
+
+## CGU (`cgu.ts`, fonte `transparencia_federal`)
+
+Fonte: API do Portal da Transparência do Governo Federal,
+`https://api.portaldatransparencia.gov.br/api-de-dados/`. Documentação
+técnica: `https://api.portaldatransparencia.gov.br/v3/api-docs`.
+
+**Chave.** A API pede uma chave, lida de `PORTAL_TRANSPARENCIA_KEY` no
+`.env` e enviada só no cabeçalho `chave-api-dados`. Ela nunca entra em
+endereço, log, resposta guardada ou arquivo.
+
+**Intervalo.** 2 segundos entre consultas (30 por minuto). O limite
+oficial não foi localizado; uma fonte não oficial cita 400 por minuto de
+dia, 700 de madrugada e 180 nas APIs restritas. Resposta 429 (excesso): o
+motor espera e tenta de novo. Resposta 403: para.
+
+### PROIBIDO: beneficiário pessoa física
+
+Este coletor só trabalha com **totais por município**. Nunca consultar
+nem gravar dado de beneficiário por pessoa (Bolsa Família, BPC, auxílios
+e afins).
+
+- Só são usados os 4 endpoints da lista `ENDPOINTS` em `cgu.ts`. Nenhum
+  endpoint com "beneficiario" no nome pode entrar nela.
+- Registro cujo favorecido não é um CNPJ é recusado: não vai para a
+  tabela e é retirado da resposta antes de ela ser guardada. A rodada
+  avisa no log.
+- Nos totais de Bolsa Família e BPC, se a resposta trouxer qualquer campo
+  de pessoa (CPF, NIS, beneficiário, titular, favorecido), a coleta para.
+
+### O que é coletado
+
+Cidades ativas (hoje, Barra Mansa), de 2023 em diante:
+
+| `kind` | Endpoint | O que é |
+|---|---|---|
+| `constitucional` | `despesas/transferencias` | Transferências constitucionais e royalties (FPM, FUNDEB, ITR, petróleo...) |
+| `legal_voluntaria` | `despesas/transferencias` | Transferências legais, voluntárias e específicas (saúde, merenda, assistência social...) |
+| `beneficio_social` | `novo-bolsa-familia-por-municipio` e `bpc-por-municipio` | Só o total pago no mês e a quantidade de beneficiados |
+| `convenio` | `convenios` | Convênios e contratos de repasse com órgãos federais, desde os anos 1990 |
+
+Ficam de fora: as cidades de comparação, `despesas/recursos-recebidos` e
+`emendas/favorecido` (não aceitam só o município) e o Auxílio Brasil
+(janeiro e fevereiro de 2023, antes do Novo Bolsa Família).
+
+**Transferências somadas.** A fonte manda um registro por pagamento (por
+exemplo, um por conselho escolar no "Dinheiro Direto na Escola"). O
+coletor soma tudo em uma linha por mês, tipo, órgão, ação e "quem
+recebeu". Nome de entidade não vai para a tabela; fica só na resposta
+guardada.
+
+**Só baixa o que falta.** A rodada normal baixa os meses que ainda não
+tem e, de novo, o mês corrente e os 3 anteriores (a fonte pode corrigir).
+Os convênios são baixados inteiros a cada rodada. A lista de meses já
+baixados fica em `data_sources.config.months`. `--forcar` baixa tudo.
+
+### Regra de cada campo de `federal_transfers`
+
+| Campo | Transferências | Bolsa Família e BPC | Convênios |
+|---|---|---|---|
+| `external_id` | `cgu:transf:<cidade>:<AAAAMM>:<kind>:<código do órgão>:<código da ação>:<quem recebeu>` | `cgu:beneficio:<cidade>:<AAAAMM>:<programa>` | `cgu:convenio:<id do convênio na CGU>` |
+| `kind` | pelo tipo da fonte (tabela acima) | `beneficio_social` | `convenio` |
+| `program` | código e nome da ação, como na fonte ("0045 - TRANSFERENCIA AO FUNDO DE PARTICIPACAO DOS MUNICIPIOS - FPM...") | nome do programa na fonte | número e objeto do convênio |
+| `origin_agency` | órgão, como na fonte (inclusive "Sem informação", que é o que vem nas constitucionais) | "Não informado pela fonte" (a resposta não traz o órgão) | órgão concedente |
+| `amount` | soma do mês, convertida do formato "7.448.845,34"; devolução vem negativa, como "- 842.782,43" | total pago no mês | valor liberado até a data da coleta (acumulado) |
+| `recipient_kind` | pelo tipo de favorecido (ver abaixo) | `families` | pelo tipo do convenente |
+| `beneficiary_count` | vazio | quantidade de beneficiados no mês | vazio |
+| `reference_at` | dia 1 do mês | dia 1 do mês | data da última liberação; sem ela, início da vigência; sem ela, publicação |
+| `situation` | vazio (a fonte não informa) | vazio | situação, como na fonte ("CONCLUÍDO", "CONVÊNIO ANULADO"...) |
+| `source_url` | consulta da primeira página do mês | a consulta exata | a página da consulta que trouxe o convênio |
+
+**Quem recebeu (`recipient_kind`).**
+
+| Tipo de favorecido na fonte | `recipient_kind` |
+|---|---|
+| "Administração Pública Municipal" | `municipal_government` (prefeitura e fundos municipais) |
+| "Administração Pública", com modalidade 40, 41 ou 45 (transferência a município, fundo a fundo) ou com nome começando por "FUNDO MUNICIPAL", "MUNICIPIO DE" ou "PREFEITURA" | `municipal_government` (é como vem o Fundo Municipal de Saúde) |
+| "Entidades Sem Fins Lucrativos" | `entity` (conselhos escolares, hospitais filantrópicos) |
+| total de Bolsa Família ou BPC | `families` |
+| qualquer outro | `other` (revisar) |
+
+**Somas.**
+
+- Toda soma ou total de `federal_transfers` filtra por `kind` e por
+  `recipient_kind`.
+- "Repasses à Prefeitura" = `constitucional` e `legal_voluntaria` com
+  `recipient_kind = municipal_government`.
+- **Convênio nunca entra em soma de repasses.** O valor é acumulado de
+  vários anos e o dinheiro liberado pode já aparecer nas transferências
+  do mês.
+- Benefício pago às famílias não é repasse à Prefeitura: aparece
+  separado, só com número, fonte e data.
+
+**Valor líquido do FUNDEB.** Nas transferências constitucionais, a CGU
+mostra o FPM já sem os 20% retidos para o FUNDEB. O RREO do SICONFI
+mostra a receita bruta. Os dois números estão certos e são diferentes: a
+tela precisa dizer qual está mostrando. A conferência de 2025 está em
+"Conferência do FPM", abaixo.
+
+Mês que já tinha dado e volta vazio não é tocado, e a rodada fica
+"suspicious". Linha que some da fonte não é apagada: fica um registro
+"removed_from_source".
+
+### Conferência do FPM (2025, Barra Mansa)
+
+Feita em 21/12/2026, com as duas fontes já no banco. Nenhum número foi
+corrigido: são versões diferentes do mesmo repasse.
+
+| Versão | Valor | Fonte |
+|---|---|---|
+| FPM, soma dos 12 meses (ação 0045) | R$ 103.646.400,46 | CGU |
+| Cota-Parte do FPM, receita bruta (mensal + extraordinárias) | R$ 145.530.162,16 | SICONFI: RREO do 6º bimestre e balanço anual (DCA) |
+| ... só a cota mensal, bruta | R$ 129.557.999,72 | SICONFI, DCA |
+| ... só as cotas extraordinárias | R$ 15.972.162,44 | SICONFI, DCA |
+| Dedução para o FUNDEB | R$ 25.911.599,26 | SICONFI, DCA |
+
+- **No ano, fecha no centavo:** cota mensal bruta menos a dedução do
+  FUNDEB = 129.557.999,72 - 25.911.599,26 = 103.646.400,46, o total da
+  CGU. A CGU mostra o FPM líquido do FUNDEB e só a cota mensal.
+- **Cotas extraordinárias** (as parcelas extras de julho, setembro e
+  dezembro): estão na receita do município, mas **não aparecem** na lista
+  de transferências constitucionais da CGU para Barra Mansa, em nenhuma
+  ação.
+- **Mês a mês:** em 8 meses a CGU é exatamente 80% do valor mensal do
+  RREO. Em julho, setembro e dezembro o RREO é maior (as extras). Em
+  junho a CGU fica R$ 337.582,68 acima de 80% do RREO: **sem
+  explicação** no mês; no ano a diferença some.
+
+### "Ver no site oficial"
+
+Página da cidade no Portal da Transparência. O modelo fica em
+`data_sources.config.publicUrlTemplate`:
+`https://portaldatransparencia.gov.br/localidades/{ibge}-{slug}`. Para
+Barra Mansa: `.../localidades/3300407-barra-mansa`, conferido no
+navegador em 21/12/2026. O site responde com verificação humana a
+programas, então o endereço **não é conferido pelo coletor**: cada cidade
+nova precisa ser conferida à mão.

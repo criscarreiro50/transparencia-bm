@@ -23,10 +23,11 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
    - os índices GIN `contracts_search_vector_idx` e `gazette_acts_search_vector_idx`;
    - o índice único parcial `contracts_agency_number_sem_pncp_key` (impede dois contratos sem `pncp_id` com o mesmo órgão e o mesmo `number_key`).
 
-   Existem também duas travas (`CHECK`) que o Prisma não enxerga e que não podem ser removidas: `contracts_pncp_ou_documento_check` (todo contrato tem `pncp_id` ou `document_id`) e `source_documents_dados_pessoais_bucket_check` (documento com dados pessoais só no bucket restrito).
+   Existem também três travas (`CHECK`) que o Prisma não enxerga e que não podem ser removidas: `contracts_pncp_ou_documento_check` (todo contrato tem `pncp_id` ou `document_id`), `source_documents_dados_pessoais_bucket_check` (documento com dados pessoais só no bucket restrito) e `federal_transfers_beneficiarios_so_familias_check` (quantidade de beneficiados só nos totais pagos às famílias).
 2. **RLS.** Toda tabela nova precisa de RLS ligado (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) na mesma migration que a cria, sem nenhuma política para `anon` ou `authenticated`. O site lê o banco só pelo servidor, com o Prisma. Ao criar tabela, aumente também o `MIN_PUBLIC_TABLES` em `.github/workflows/backup.yml`.
 3. **Busca.** A busca do Portal só indexa atos de interesse público (contratos, licitações, decretos, leis). Em `gazette_acts`, o ato só entra na busca com `is_searchable = true`; o padrão é `false` e a `search_vector` fica vazia nesse caso. Nunca marque como pesquisável ato com dado de saúde ou de pessoa sem interesse público. O texto inteiro da edição (`gazette_editions.full_text`) nunca alimenta a busca.
 4. **Unidade em `fiscal_entries`.** A tabela guarda valores em reais (`unit = brl`) e percentuais (`unit = percent`) lado a lado. Toda soma, total ou média de `fiscal_entries` filtra por `unit`. Nunca some percentual com reais.
+5. **Somas em `federal_transfers`.** Toda soma ou total filtra por `kind` e por `recipient_kind`. "Repasses à Prefeitura" são só `constitucional` e `legal_voluntaria` com `recipient_kind = municipal_government`. Convênio (`kind = convenio`) nunca entra em soma de repasses: o valor é acumulado e pode repetir o repasse mensal. Benefício pago às famílias (`recipient_kind = families`) aparece separado, só com número, fonte e data, sem texto de avaliação.
 
 ## Rotina de todo commit
 
@@ -40,6 +41,7 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 
 - O motor fica em `collectors/core/` e cada fonte em `collectors/<fonte>.ts`. As regras do motor e de cada campo estão em `collectors/LEIA-ME.md`: leia antes de mexer e atualize junto com o código.
 - Todo acesso a uma fonte passa por `collectors/core/http.ts` (intervalo mínimo da fonte, identificação do projeto, novas tentativas). Nunca burlar login, CAPTCHA ou bloqueio. Ao primeiro bloqueio (403, verificação antirrobô), pare naquela fonte: não tente de novo, nem em outras páginas do mesmo site.
+- **Proibido dado de beneficiário pessoa física.** Nenhum coletor consulta nem grava dado por pessoa de programa social (Bolsa Família, BPC, auxílios e afins): só totais por município. Se um endpoint devolve dado por pessoa, não use. No coletor da CGU, a lista de endpoints permitidos é fixa (`ENDPOINTS` em `collectors/cgu.ts`) e registro cujo favorecido não é CNPJ é recusado, sem ser gravado nem guardado.
 - Coleta que volta vazia onde já havia dado não sobrescreve nada. Linhas nunca são apagadas pelo coletor.
 - Coletor nenhum usa o cliente global do banco: usa `ctx.db`. Depois de mexer no motor ou em um coletor, rode `pnpm collect:provas` (não grava nada e não acessa nenhuma fonte).
 - Nenhum agendamento de coleta existe ainda: as rodadas são manuais (`pnpm collect --source=<fonte>`).
