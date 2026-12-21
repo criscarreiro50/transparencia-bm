@@ -53,6 +53,7 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - **O log das coletas é público.** Nenhum `ctx.log` escreve nome de pessoa física, CPF, resposta bruta ou dado de linha: só contagens, tempos, endereços de consulta e resultados. Não enfraqueça o filtro de `collectors/core/log.ts` nem o passo "Conferir o log" do `_coleta.yml`.
 - **Fonte bloqueada fica desligada.** No 403 o motor desliga a fonte (`is_active = false`, motivo em `config.blocked`). Só a Cris religa. Nunca use `--incluir-desligada` em fonte desligada por bloqueio.
 - **Secrets do GitHub:** só `DIRECT_URL` e `PORTAL_TRANSPARENCIA_KEY`. A `service_role` não vai para o GitHub. Workflow novo: permissão mínima (`contents: read`), ações fixadas pelo commit, nada em pull request.
+- **Pendente antes do lançamento (decisão de 21/12/2026):** o GitHub desliga agendas de repositório público depois de 60 dias sem atividade. Hoje não há proteção automática (o GitHub avisa por e-mail e religa-se à mão). Antes do lançamento, implementar um commit automático a cada 50 dias. Detalhes em `collectors/LEIA-ME.md`.
 - Rodada à mão: `pnpm collect --source=<fonte>`.
 
 ## Documentos com dados pessoais (decisão de 18/12/2026)

@@ -67,6 +67,22 @@ Se acontecer, a rodada falha com a mensagem "NEXT_PUBLIC_SUPABASE_URL ou
 SUPABASE_SERVICE_ROLE_KEY não estão definidas": pare e decida com a
 responsável.
 
+### Os 60 dias do GitHub (decisão de 21/12/2026)
+
+O GitHub desliga a agenda de repositório público depois de 60 dias sem
+atividade no repositório. Isso atinge as coletas, o Vigia e o backup.
+
+- **Por enquanto, nada automático.** O GitHub avisa por e-mail antes de
+  desligar. Para religar: aba **Actions** → cada workflow → **Enable
+  workflow**. Enquanto o projeto recebe commits, a contagem nem começa.
+- **Limite:** se a agenda for desligada, o Vigia para junto e não avisa.
+  O único aviso é o e-mail do GitHub.
+- **PENDENTE, antes do lançamento:** implementar um commit automático a
+  cada 50 dias (um workflow que atualiza uma data em um arquivo próprio).
+  Vai pedir permissão de escrita no código só para esse workflow.
+- Religar os workflows pela API, sem commit, foi descartado por ora: a
+  documentação do GitHub não confirma que isso zera a contagem.
+
 ### O log é público
 
 O repositório é público, e o log de cada execução também. Por isso:
