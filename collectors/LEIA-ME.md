@@ -16,16 +16,145 @@ pnpm collect --source=pncp
 | `--source=<fonte>` | Qual fonte coletar. Hoje: `siconfi`, `ibge`, `transparencia_federal` (CGU) e `pncp` |
 | `--forcar` | Baixa tudo de novo, mesmo que a fonte não indique novidade |
 | `--simular-vazio` | Só para teste: usa respostas vazias, sem acessar a fonte |
+| `--incluir-desligada` | Roda mesmo com a fonte desligada. Só à mão, para testar um coletor novo antes de ligar a fonte. Nunca para fonte desligada por bloqueio |
+| `--agendada` | Marca a rodada como disparada pela agenda (`trigger = "cron"`) |
+| `--ci` | Coleta automática: o código de saída é 1 só quando a rodada deve virar aviso |
+| `--vigia` | Não coleta: confere se alguma fonte ligada está parada (sem `--source`) |
 
-O comando termina com código 0 (sucesso), 1 (falha) ou 2 (coleta suspeita).
+Sem `--ci`, o comando termina com código 0 (sucesso), 1 (falha), 2
+(coleta suspeita), 3 (`partial`: a fonte não entregou alguma parte) ou 5
+(fonte desligada, nada acessado).
 
-O agendamento automático ainda não existe. Por enquanto as coletas são
-manuais.
+O comando lê o `.env` se ele existir. No GitHub Actions não há `.env`: as
+variáveis vêm dos secrets.
+
+## Coleta automática (GitHub Actions)
+
+Os 4 coletores rodam sozinhos. Cada fonte tem o seu workflow em
+`.github/workflows/`, todos usando o modelo comum `_coleta.yml`.
+
+| Workflow | Fonte | Quando (horário de Brasília) | Custo de uma rodada normal |
+|---|---|---|---|
+| Coleta · SICONFI | `siconfi` | todo dia, 01:17 | menos de 10 consultas |
+| Coleta · PNCP | `pncp` | todo dia, 02:07 | cerca de 110 consultas, 30 minutos |
+| Coleta · CGU | `transparencia_federal` | quarta, 04:23 | cerca de 25 consultas |
+| Coleta · IBGE | `ibge` | quinta, 04:23 | 4 consultas |
+| Vigia das coletas | (nenhuma: só lê o banco) | todo dia, 06:41 | 0 |
+
+- A agenda do GitHub é em UTC e **pode atrasar horas**. Não afeta os
+  dados. Pode coincidir com o backup de domingo sem problema: o backup
+  copia um retrato consistente do banco.
+- A mesma agenda fica em `data_sources.schedule` (vem do seed). Ao mudar
+  um horário, mude nos dois lugares: o Vigia calcula o intervalo de cada
+  fonte por esse campo.
+- Cada workflow também roda à mão: aba **Actions** → escolha o workflow →
+  **Run workflow**. Opções: "Baixar tudo de novo" e "TESTE: falhar de
+  propósito" (não acessa nada; serve para testar o e-mail de aviso).
+- A mesma fonte nunca roda duas vezes ao mesmo tempo, e o problema de uma
+  fonte não segura as outras.
+- Nada roda em pull request.
+
+**Secrets** (Settings → Secrets and variables → Actions):
+
+| Secret | Quem usa | Observação |
+|---|---|---|
+| `DIRECT_URL` | todos (e o backup) | O coletor usa a mesma conexão do backup. Se a senha do banco mudar, atualize |
+| `PORTAL_TRANSPARENCIA_KEY` | só "Coleta · CGU" | A chave da API da CGU |
+
+A `service_role` **não** vai para o GitHub. Ela só serve para guardar no
+Storage uma resposta acima de 1 MB, o que nenhuma fonte mandou até hoje.
+Se acontecer, a rodada falha com a mensagem "NEXT_PUBLIC_SUPABASE_URL ou
+SUPABASE_SERVICE_ROLE_KEY não estão definidas": pare e decida com a
+responsável.
+
+### O log é público
+
+O repositório é público, e o log de cada execução também. Por isso:
+
+- o coletor só escreve contagens, tempos, endereços das consultas e
+  resultados;
+- toda mensagem passa pelo filtro de `core/log.ts`, que esconde segredos,
+  URL e servidor do banco, CPF (inteiro ou formatado) e os dados de linha
+  que o banco cita em erros. De um erro do banco ficam só o tipo, o
+  código e a última linha;
+- em toda execução, o passo "Conferir o log" procura no log por URL de
+  banco, chave, CPF e pelo valor dos secrets. Se achar, o job fica
+  vermelho, mostrando só as contagens.
+
+Ao escrever um `ctx.log` novo: nunca nome de pessoa física, CPF, resposta
+bruta ou dado de linha.
+
+### Quando chega um aviso
+
+O aviso é o e-mail que o GitHub manda quando um job fica vermelho. O job
+fica vermelho assim (`core/saude.ts`):
+
+| O que aconteceu | Situação da rodada | Quando avisa |
+|---|---|---|
+| A fonte não respondeu (rede, erro 5xx, limite) | `failed` ou `partial` | Na 3ª rodada seguida sem sucesso. Antes disso o job fica verde, com um alerta amarelo |
+| A fonte voltou vazia onde já havia dado | `suspicious` | Na hora |
+| Bloqueio (403) | `failed`, e a fonte é desligada | Na hora |
+| Resposta fora do formato, erro do banco ou do programa | `failed` | Na hora |
+| Fonte ligada sem sucesso há mais que o dobro do intervalo | (Vigia) | No Vigia do dia |
+| O log pode ter dado que não devia ser público | (passo "Conferir o log") | Na hora |
+
+O que fazer:
+
+1. Abra a execução vermelha (o link vem no e-mail). A página mostra um
+   resumo e a linha de erro. O motivo completo fica em
+   `collection_runs.error_message`.
+2. **A fonte não respondeu, 3 vezes seguidas:** veja se o site da fonte
+   está no ar. Se voltou, rode o workflow à mão: a rodada retoma o que
+   ficou pendente. Se continua fora, espere; nada foi perdido.
+3. **Coleta suspeita:** nada foi sobrescrito. Confira no site da fonte se
+   o dado sumiu mesmo ou se foi uma falha dela. Não "corrija" o banco.
+4. **Bloqueio:** a fonte foi desligada sozinha (`is_active = false`, com
+   o motivo em `data_sources.config.blocked`). **Não tente de novo, nem em
+   outra página do mesmo site, e não contorne.** Avise a responsável, que
+   decide o que fazer. Só ela religa a fonte (`is_active = true`).
+5. **Erro de formato, do banco ou do programa:** a fonte mudou a resposta
+   ou há um defeito. Precisa de quem desenvolve. Nenhum lote ficou pela
+   metade.
+6. **Vigia:** uma fonte ligada não tem sucesso há muito tempo. Veja na
+   aba Actions se o workflow dela está rodando. O GitHub desliga a agenda
+   de repositório público depois de 60 dias sem atividade: se foi isso,
+   **Actions** → o workflow → **Enable workflow**.
+7. **Log com dado indevido:** na página da execução, menu **···** →
+   **Delete all logs**, e avise quem desenvolve.
+
+Fonte desligada (à mão ou por bloqueio) não gera aviso repetido: a rodada
+agendada não acessa nada e termina verde, com um alerta amarelo.
+
+### Parte pendente e situação "partial"
+
+No PNCP e na CGU, cada consulta de um período é uma **parte** (um ano de
+um órgão ou de uma modalidade; um mês). As partes passam por `ctx.part`:
+
+- a resposta bruta de cada parte é guardada assim que chega;
+- se a fonte não entregar uma parte depois das novas tentativas, ela fica
+  **pendente** e a rodada segue com as outras;
+- as partes que vieram são lidas e conferidas inteiras antes de gravar, e
+  gravadas em lotes, como sempre. Nenhum lote fica pela metade;
+- parte pendente não é tocada, não é marcada como baixada e não gera
+  "sumiu da fonte";
+- a rodada termina como `partial` e **não** atualiza a data do último
+  sucesso. A rodada seguinte baixa de novo o que ficou pendente;
+- ligação que dependia da parte pendente (por exemplo, contrato cuja
+  licitação não veio) é feita quando a parte chegar;
+- depois de 5 partes seguidas sem resposta, a fonte é considerada fora do
+  ar: o resto fica pendente sem novas consultas;
+- se nenhuma parte veio, a rodada é `failed` (falha passageira).
+
+Bloqueio (403) e resposta fora do formato **não** são tolerados: param a
+coleta inteira. SICONFI e IBGE não usam partes: são poucas consultas.
+
 
 ## O motor (`core/`)
 
 Todo coletor passa pelas mesmas etapas (`core/runner.ts`):
 
+0. **Fonte desligada não é acessada.** Se `data_sources.is_active` é
+   falso, o comando termina sem criar execução e sem nenhuma consulta.
 1. Cria uma execução (`collection_runs`) com a situação "running".
 2. **Baixa** os dados da fonte (`core/http.ts`):
    - espera o intervalo mínimo da fonte (`data_sources.min_interval_seconds`);
@@ -48,8 +177,11 @@ Todo coletor passa pelas mesmas etapas (`core/runner.ts`):
      `change_logs`, com o antes e o depois.
    - Linha que sumiu da fonte não é apagada: fica um registro
      "removed_from_source" em `change_logs`.
-6. Fecha a execução como "success", "failed" ou "suspicious". Só o sucesso
-   atualiza `data_sources.last_success_at`.
+6. Fecha a execução como "success", "partial", "failed" ou "suspicious".
+   Só o sucesso atualiza `data_sources.last_success_at`.
+7. **Bloqueio (403):** a coleta para na hora, nada é gravado nas tabelas
+   e a fonte é desligada (`is_active = false`), com data e motivo em
+   `data_sources.config.blocked`.
 
 Rodadas de teste (`--simular-vazio`) ficam no histórico com
 `trigger = "test"` e não contam como coleta anterior nem para alertas.
@@ -78,7 +210,10 @@ exceção é dentro de transação de teste, que é desfeita no fim.
 
 **Ao primeiro bloqueio, pare naquela fonte.** Resposta 403 ou tela de
 verificação antirrobô não se tenta de novo, nem em outra página do mesmo
-site. Registre e avise.
+site. Registre e avise. O motor faz isso sozinho no 403: desliga a fonte,
+e a agenda não a acessa mais até a responsável religar. Tela antirrobô
+que responde 200 cai como "resposta fora do formato" e vira aviso na
+hora: nesse caso, desligue a fonte à mão.
 
 ## Provas (`testes/provas.ts`)
 
@@ -106,6 +241,10 @@ do SICONFI, da CGU e do PNCP.
 | 11 | PNCP, contratos vazios no meio de uma coleta boa: rodada "suspicious", contratos intactos e o resto gravado. E `--simular-vazio` sobre os dados reais: nenhuma requisição, nada muda |
 | 12 | PNCP: contrato que entrou só pelo Boletim (sem `pncp_id`) é completado quando aparece no PNCP, sem criar outro; o documento continua ligado |
 | 13 | SICONFI e IBGE: resposta ou valor fora do formato no meio da carga não grava nada, nem o que foi lido antes |
+| 14 | Parte pendente (PNCP e CGU): erro 500 em uma parte deixa a rodada "partial", o resto é gravado inteiro, a parte não é marcada como baixada e não gera "sumiu da fonte"; a rodada seguinte retoma e faz as ligações que faltavam; depois de 5 partes seguidas sem resposta, nenhuma outra consulta é feita |
+| 15 | Bloqueio (403): a coleta para na hora, nada é gravado, a fonte é desligada com o motivo, e a rodada seguinte não faz nenhuma consulta |
+| 16 | Avisos: falha passageira só avisa na 3ª rodada seguida sem sucesso (teste não conta; um sucesso zera); suspeita e erro de formato avisam na hora; o Vigia acusa fonte parada há mais que o dobro do intervalo |
+| 17 | Log público: o filtro esconde CPF, URL e servidor do banco e os dados de linha de um erro do banco; o log de uma rodada do PNCP não tem CPF, nome de pessoa física nem usuário |
 
 Rode depois de mexer no motor ou em um coletor.
 
@@ -477,7 +616,7 @@ Mansa), de 2023 em diante:
   de um ano (e atas assinadas em 2022 que valiam em 2023 também vêm). O
   coletor junta pelo identificador.
 - Rodada normal: baixa o ano corrente, o anterior e o que nunca foi
-  baixado. `--forcar` baixa tudo. O que já foi baixado fica em
+  baixado (inclusive o que ficou pendente numa rodada "partial"). `--forcar` baixa tudo. O que já foi baixado fica em
   `data_sources.config.parts`.
 
 Ficam de fora, por enquanto: os itens de cada licitação (e, com eles, o

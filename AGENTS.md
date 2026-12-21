@@ -49,7 +49,11 @@ Upgrade reminders emitted by this project's installed Next.js CLI during `next d
 - **Apagar linhas só com aprovação da Cris.** Nenhum `DELETE`, `TRUNCATE` ou `deleteMany` em tabela nenhuma, à mão ou por script, sem ela aprovar antes. Se parecer necessário apagar (carga errada, linha duplicada), pare e explique o motivo, quais linhas e a alternativa. A única exceção é dentro de transação de teste que é desfeita no fim (como em `collectors/testes/provas.ts`).
 - **Carga que falha no meio não deixa dado pela metade.** Todo coletor grava em duas fases: lê e confere tudo antes de gravar a primeira linha e, depois, grava cada parte (relatório, indicador, mês, lote) em uma transação própria, com `atomic` (`collectors/core/db.ts`).
 - Coletor nenhum usa o cliente global do banco: usa `ctx.db`. Depois de mexer no motor ou em um coletor, rode `pnpm collect:provas` (não grava nada e não acessa nenhuma fonte).
-- Nenhum agendamento de coleta existe ainda: as rodadas são manuais (`pnpm collect --source=<fonte>`).
+- **Coleta automática.** Os 4 coletores rodam pelo GitHub Actions (`.github/workflows/coleta-*.yml`, modelo comum em `_coleta.yml`) e o `vigia.yml` confere todo dia se alguma fonte parou. A agenda, os secrets e o que fazer em cada aviso estão em `collectors/LEIA-ME.md`. Ao mudar um horário, mude no workflow e no `schedule` da fonte em `prisma/seed.ts`.
+- **O log das coletas é público.** Nenhum `ctx.log` escreve nome de pessoa física, CPF, resposta bruta ou dado de linha: só contagens, tempos, endereços de consulta e resultados. Não enfraqueça o filtro de `collectors/core/log.ts` nem o passo "Conferir o log" do `_coleta.yml`.
+- **Fonte bloqueada fica desligada.** No 403 o motor desliga a fonte (`is_active = false`, motivo em `config.blocked`). Só a Cris religa. Nunca use `--incluir-desligada` em fonte desligada por bloqueio.
+- **Secrets do GitHub:** só `DIRECT_URL` e `PORTAL_TRANSPARENCIA_KEY`. A `service_role` não vai para o GitHub. Workflow novo: permissão mínima (`contents: read`), ações fixadas pelo commit, nada em pull request.
+- Rodada à mão: `pnpm collect --source=<fonte>`.
 
 ## Documentos com dados pessoais (decisão de 18/12/2026)
 

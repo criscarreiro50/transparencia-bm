@@ -1,0 +1,133 @@
+# Modelo comum das coletas automáticas. NÃO é para rodar direto: quem chama
+# são os workflows "Coleta · <fonte>" e "Vigia das coletas".
+#
+# - O repositório é público, e o log de cada execução também. O coletor só
+#   escreve contagens, tempos e resultados (filtro em collectors/core/log.ts),
+#   e o passo "Conferir o log" procura segredo, URL de banco e CPF em TODA
+#   execução. Se achar, o job fica vermelho.
+# - Só roda pela agenda ou à mão (nunca em pull request).
+# - O que fazer quando chegar um aviso: collectors/LEIA-ME.md.
+name: Coleta (modelo comum, não rodar)
+
+on:
+  workflow_call:
+    inputs:
+      fonte:
+        description: "siconfi, ibge, transparencia_federal, pncp ou vigia"
+        required: true
+        type: string
+      forcar:
+        type: boolean
+        default: false
+      simular_falha:
+        type: boolean
+        default: false
+    secrets:
+      DIRECT_URL:
+        required: true
+      PORTAL_TRANSPARENCIA_KEY:
+        required: false
+
+# Só leitura do código. Nenhuma outra permissão sobre o repositório.
+permissions:
+  contents: read
+
+jobs:
+  coleta:
+    name: ${{ inputs.fonte }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash -euo pipefail {0}
+    env:
+      FONTE: ${{ inputs.fonte }}
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - name: Falha simulada (teste do aviso por e-mail)
+        if: ${{ inputs.simular_falha }}
+        run: |
+          echo "::error::Falha SIMULADA para testar o aviso por e-mail. Nenhuma fonte e nenhum banco foram acessados."
+          exit 1
+
+      - name: Conferir a fonte pedida
+        run: |
+          case "$FONTE" in
+            siconfi|ibge|transparencia_federal|pncp|vigia) echo "Fonte: $FONTE" ;;
+            *) echo "::error::Fonte desconhecida."; exit 1 ;;
+          esac
+
+      - name: Baixar o código
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Instalar o Node 24
+        # actions/setup-node v7.2.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+
+      - name: Instalar as dependências
+        run: |
+          corepack enable
+          pnpm --version
+          pnpm install --frozen-lockfile
+
+      - name: Coletar
+        env:
+          # O coletor usa a mesma conexão do backup. Nenhum outro segredo do
+          # banco vai para o GitHub (a service_role fica só no computador).
+          DATABASE_URL: ${{ secrets.DIRECT_URL }}
+          PORTAL_TRANSPARENCIA_KEY: ${{ secrets.PORTAL_TRANSPARENCIA_KEY }}
+          AGENDADA: ${{ github.event_name == 'schedule' }}
+          FORCAR: ${{ inputs.forcar }}
+        run: |
+          if [ -z "${DATABASE_URL:-}" ]; then
+            echo "::error::O secret DIRECT_URL não está cadastrado no repositório."
+            exit 1
+          fi
+          if [ "$FONTE" = "vigia" ]; then
+            ARGS=(--vigia)
+          else
+            ARGS=("--source=$FONTE" --ci)
+            if [ "$AGENDADA" = "true" ]; then ARGS+=(--agendada); fi
+            if [ "$FORCAR" = "true" ]; then ARGS+=(--forcar); fi
+          fi
+          set +e
+          pnpm collect "${ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/coleta.log"
+          CODIGO=${PIPESTATUS[0]}
+          set -e
+          exit "$CODIGO"
+
+      - name: Conferir o log (o log é público)
+        if: always()
+        env:
+          SEGREDO_BANCO: ${{ secrets.DIRECT_URL }}
+          SEGREDO_CGU: ${{ secrets.PORTAL_TRANSPARENCIA_KEY }}
+        run: |
+          LOG="$RUNNER_TEMP/coleta.log"
+          if [ ! -f "$LOG" ]; then
+            echo "Sem log de coleta nesta execução: nada a conferir."
+            exit 0
+          fi
+          conta() { grep -Ec -- "$1" "$LOG" || true; }
+          fixo() { if [ -n "$1" ]; then grep -Fc -- "$1" "$LOG" || true; else echo 0; fi; }
+          URL_BANCO=$(conta 'postgres(ql)?://')
+          SERVIDOR=$(conta 'supabase\.(com|co|net)')
+          CHAVES=$(conta 'eyJ[A-Za-z0-9_-]{10,}\.|sb_(secret|publishable)_')
+          CPF_FORMATADO=$(conta '[0-9]{3}\.[0-9]{3}\.[0-9]{3}-[0-9]{2}')
+          CPF_DIGITOS=$(conta '(^|[^0-9A-Za-z/.-])[0-9]{11}($|[^0-9A-Za-z/.-])')
+          VALOR_BANCO=$(fixo "$SEGREDO_BANCO")
+          VALOR_CGU=$(fixo "$SEGREDO_CGU")
+          LINHAS=$(wc -l < "$LOG")
+          rm -f "$LOG"
+          echo "Linhas conferidas: $LINHAS"
+          echo "URL de banco: $URL_BANCO | servidor do banco: $SERVIDOR | chaves: $CHAVES | CPF formatado: $CPF_FORMATADO | CPF só dígitos: $CPF_DIGITOS | valor de secret: $((VALOR_BANCO + VALOR_CGU))"
+          TOTAL=$((URL_BANCO + SERVIDOR + CHAVES + CPF_FORMATADO + CPF_DIGITOS + VALOR_BANCO + VALOR_CGU))
+          if [ "$TOTAL" -ne 0 ]; then
+            echo "::error::O log desta execução pode conter dado que não devia ser público. Apague o log da execução (menu ··· > Delete all logs) e avise quem desenvolve."
+            exit 1
+          fi
+          echo "Log limpo."

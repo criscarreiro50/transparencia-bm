@@ -27,6 +27,8 @@ cópia do banco toda semana e guarda **criptografada**.
 2. **O GitHub desliga a agenda depois de 60 dias sem atividade no
    repositório.** Ele avisa por e-mail antes. Para religar: aba **Actions** →
    **Backup do banco** → **Enable workflow**.
+   O mesmo vale para as coletas automáticas e para o Vigia (veja
+   `collectors/LEIA-ME.md`).
 3. **O secret `DIRECT_URL` precisa acompanhar a senha do banco.** Se a senha
    mudar no Supabase, atualize em **Settings → Secrets and variables →
    Actions**. Senão o backup falha.

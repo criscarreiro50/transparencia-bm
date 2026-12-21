@@ -33,7 +33,7 @@ const dataSources: SeedSource[] = [
     slug: "ibge",
     name: "IBGE",
     baseUrl: "https://servicodados.ibge.gov.br/api/",
-    schedule: "0 6 * * *",
+    schedule: "23 7 * * 4", // quinta, 04:23 de Brasília (a agenda do GitHub é em UTC)
     accessType: "api",
     minIntervalSeconds: 1,
   },
@@ -41,7 +41,7 @@ const dataSources: SeedSource[] = [
     slug: "siconfi",
     name: "SICONFI / Tesouro Nacional",
     baseUrl: "https://apidatalake.tesouro.gov.br/ords/siconfi/tt/",
-    schedule: "0 6 * * *",
+    schedule: "17 4 * * *", // todo dia, 01:17 de Brasília
     accessType: "api",
     minIntervalSeconds: 1,
   },
@@ -49,7 +49,7 @@ const dataSources: SeedSource[] = [
     slug: "pncp",
     name: "Portal Nacional de Contratações Públicas (PNCP)",
     baseUrl: "https://pncp.gov.br/api/consulta",
-    schedule: "0 */6 * * *",
+    schedule: "7 5 * * *", // todo dia, 02:07 de Brasília
     accessType: "api",
     // O PNCP respondeu 429 (limite) na 8ª consulta com 1,2 s de intervalo
     // (medição de 21/12/2026). Com 5 s, nenhum bloqueio.
@@ -59,7 +59,7 @@ const dataSources: SeedSource[] = [
     slug: "transparencia_federal",
     name: "Portal da Transparência do Governo Federal (CGU)",
     baseUrl: "https://api.portaldatransparencia.gov.br/api-de-dados/",
-    schedule: "0 6 * * *",
+    schedule: "23 7 * * 3", // quarta, 04:23 de Brasília
     accessType: "api",
     // A CGU limita as requisições por minuto e o número oficial não foi
     // localizado: 2 s (30 por minuto) fica bem abaixo de qualquer limite citado.

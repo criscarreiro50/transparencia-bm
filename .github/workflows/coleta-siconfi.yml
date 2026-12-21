@@ -1,0 +1,36 @@
+# SICONFI (Tesouro Nacional): todo dia, 01:17 de Brasília. Só confere as entregas; baixa o que for novo.
+# A agenda do GitHub é em UTC (Brasília + 3 h) e pode atrasar.
+# Regras e o que fazer em caso de aviso: collectors/LEIA-ME.md.
+name: Coleta · SICONFI
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      forcar:
+        description: "Baixar tudo de novo (--forcar)"
+        type: boolean
+        default: false
+      simular_falha:
+        description: "TESTE: falhar de propósito, sem acessar nada (testa o e-mail de aviso)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A mesma fonte nunca roda duas vezes ao mesmo tempo.
+concurrency:
+  group: coleta-siconfi
+  cancel-in-progress: false
+
+jobs:
+  coleta:
+    uses: ./.github/workflows/_coleta.yml
+    with:
+      fonte: siconfi
+      forcar: ${{ inputs.forcar || false }}
+      simular_falha: ${{ inputs.simular_falha || false }}
+    secrets:
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}

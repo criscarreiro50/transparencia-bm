@@ -1,0 +1,32 @@
+# Vigia das coletas: todo dia, 06:41 de Brasília. NÃO coleta nada: só lê o
+# banco e fica vermelho (o GitHub avisa por e-mail) se alguma fonte ligada
+# está sem coleta bem-sucedida há mais que o DOBRO do intervalo dela.
+# Existe porque um coletor que nem rodou não consegue avisar sobre si mesmo.
+# A agenda do GitHub é em UTC (Brasília + 3 h) e pode atrasar.
+name: Vigia das coletas
+
+on:
+  schedule:
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+    inputs:
+      simular_falha:
+        description: "TESTE: falhar de propósito, sem acessar nada (testa o e-mail de aviso)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vigia-coletas
+  cancel-in-progress: false
+
+jobs:
+  vigia:
+    uses: ./.github/workflows/_coleta.yml
+    with:
+      fonte: vigia
+      simular_falha: ${{ inputs.simular_falha || false }}
+    secrets:
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}

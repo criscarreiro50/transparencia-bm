@@ -1,0 +1,36 @@
+# IBGE (indicadores da cidade): toda quinta, 04:23 de Brasília. 4 consultas.
+# A agenda do GitHub é em UTC (Brasília + 3 h) e pode atrasar.
+# Regras e o que fazer em caso de aviso: collectors/LEIA-ME.md.
+name: Coleta · IBGE
+
+on:
+  schedule:
+    - cron: "23 7 * * 4"
+  workflow_dispatch:
+    inputs:
+      forcar:
+        description: "Baixar tudo de novo (--forcar)"
+        type: boolean
+        default: false
+      simular_falha:
+        description: "TESTE: falhar de propósito, sem acessar nada (testa o e-mail de aviso)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A mesma fonte nunca roda duas vezes ao mesmo tempo.
+concurrency:
+  group: coleta-ibge
+  cancel-in-progress: false
+
+jobs:
+  coleta:
+    uses: ./.github/workflows/_coleta.yml
+    with:
+      fonte: ibge
+      forcar: ${{ inputs.forcar || false }}
+      simular_falha: ${{ inputs.simular_falha || false }}
+    secrets:
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}

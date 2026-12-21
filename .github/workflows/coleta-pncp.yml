@@ -1,0 +1,36 @@
+# PNCP (licitações, atas e contratos): todo dia, 02:07 de Brasília. Cerca de 110 consultas, 30 minutos.
+# A agenda do GitHub é em UTC (Brasília + 3 h) e pode atrasar.
+# Regras e o que fazer em caso de aviso: collectors/LEIA-ME.md.
+name: Coleta · PNCP
+
+on:
+  schedule:
+    - cron: "7 5 * * *"
+  workflow_dispatch:
+    inputs:
+      forcar:
+        description: "Baixar tudo de novo (--forcar)"
+        type: boolean
+        default: false
+      simular_falha:
+        description: "TESTE: falhar de propósito, sem acessar nada (testa o e-mail de aviso)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A mesma fonte nunca roda duas vezes ao mesmo tempo.
+concurrency:
+  group: coleta-pncp
+  cancel-in-progress: false
+
+jobs:
+  coleta:
+    uses: ./.github/workflows/_coleta.yml
+    with:
+      fonte: pncp
+      forcar: ${{ inputs.forcar || false }}
+      simular_falha: ${{ inputs.simular_falha || false }}
+    secrets:
+      DIRECT_URL: ${{ secrets.DIRECT_URL }}

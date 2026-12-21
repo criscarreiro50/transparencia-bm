@@ -13,8 +13,9 @@ import { prisma } from "../../lib/prisma";
 import { cgu, parseBrl, recipientOf } from "../cgu";
 import type { Db } from "../core/db";
 import { createHttpClient, HttpError, type HttpClient } from "../core/http";
-import { redact } from "../core/log";
-import { runCollector, TEST_TRIGGER, type RunSummary } from "../core/runner";
+import { errorMessage, redact } from "../core/log";
+import { MAX_CONSECUTIVE_PENDING, runCollector, TEST_TRIGGER, type RunSummary } from "../core/runner";
+import { intervalHours, runsWithoutSuccess, sourcesHealth, verdictOf } from "../core/saude";
 import { ibge } from "../ibge";
 import { assertSanitized, currentValueOf, maskCpf, numberKeyOf, pncp, processKeyOf } from "../pncp";
 import { siconfi } from "../siconfi";
@@ -492,11 +493,22 @@ const goodMonth = (month: TestMonth, fpm = "100,00") => [
 ];
 
 async function withFakeCgu(
-  fn: (months: Record<TestMonth, unknown[]>, prepare: (tx: Db) => Promise<void>) => Promise<void>,
+  fn: (
+    months: Record<TestMonth, unknown[]>,
+    prepare: (tx: Db) => Promise<void>,
+    // status(url) diferente de 200 simula erro da fonte (prova 14).
+    control: { status: (url: URL) => number },
+  ) => Promise<void>,
 ): Promise<void> {
   const months = Object.fromEntries(TEST_MONTHS.map((m) => [m, goodMonth(m)])) as Record<TestMonth, unknown[]>;
+  const control: { status: (url: URL) => number } = { status: () => 200 };
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const status = control.status(url);
+    if (status !== 200) {
+      res.writeHead(status, { "content-type": "text/plain" }).end("erro simulado");
+      return;
+    }
     const month = url.searchParams.get("mesAno") as TestMonth | null;
     const isTransfer = url.pathname === "/despesas/transferencias" && url.searchParams.get("pagina") === "1";
     const body = isTransfer && month && months[month] ? months[month] : [];
@@ -514,7 +526,7 @@ async function withFakeCgu(
     await tx.federalTransfer.deleteMany();
   };
   try {
-    await fn(months, prepare);
+    await fn(months, prepare, control);
   } finally {
     if (realKey === undefined) delete process.env.PORTAL_TRANSPARENCIA_KEY;
     else process.env.PORTAL_TRANSPARENCIA_KEY = realKey;
@@ -745,6 +757,11 @@ type FakePncp = {
   contratos: Record<string, unknown>[];
   // Chamado antes de responder; pode esvaziar uma consulta.
   empty: (path: string) => boolean;
+  // Status da resposta (200 = normal). Serve para simular erro 500 e bloqueio 403.
+  status: (url: URL) => number;
+  // Quantas consultas chegaram ao servidor falso (total e por endereço).
+  hits: number;
+  hitsByPath: Record<string, number>;
 };
 
 const fakeProcurement = (seq: number, number: string, processo: string, published: string, extra: Record<string, unknown> = {}) => ({
@@ -834,12 +851,22 @@ const freshPncp = (): FakePncp => ({
     fakeContract(4, "36", "11222333000181", "EMPRESA DA PROVA LTDA", [0, 0, 0]),
   ],
   empty: () => false,
+  status: () => 200,
+  hits: 0,
+  hitsByPath: {},
 });
 
 async function withFakePncp(fn: (state: FakePncp, prepare: (tx: Db) => Promise<{ agencyId: string }>) => Promise<void>): Promise<void> {
   const state = freshPncp();
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    state.hits++;
+    state.hitsByPath[url.pathname] = (state.hitsByPath[url.pathname] ?? 0) + 1;
+    const status = state.status(url);
+    if (status !== 200) {
+      res.writeHead(status, { "content-type": "text/plain" }).end("erro simulado");
+      return;
+    }
     const year = (url.searchParams.get("dataInicial") ?? "").slice(0, 4);
     let data: Record<string, unknown>[] = [];
     if (year === "2026" && !state.empty(url.pathname)) {
@@ -1352,6 +1379,253 @@ async function provaFormatoSiconfiIbge(): Promise<void> {
 
 // ---------- Execução ----------
 
+// ---------- Provas 14 a 17: coleta automática ----------
+
+// Como o localHttp, mas se comporta como o cliente de verdade DEPOIS das
+// novas tentativas: resposta que não é 2xx vira HttpError com o status.
+// (As novas tentativas em si são conferidas na prova 1.)
+function strictLocalHttp(): HttpClient {
+  const inner = localHttp();
+  return {
+    get requestCount() {
+      return inner.requestCount;
+    },
+    async get(url, headers = {}) {
+      const response = await inner.get(url, headers);
+      if (response.status < 200 || response.status >= 300) {
+        throw new HttpError(`A fonte respondeu ${response.status} para ${url}`, response.status);
+      }
+      return response;
+    },
+  };
+}
+
+const removedCount = (tx: Db, runIds: string[]) =>
+  tx.changeLog.count({ where: { runId: { in: runIds }, changeType: "removed_from_source" } });
+
+async function provaPartePendente(): Promise<void> {
+  console.log("\nPROVA 14 · Parte que a fonte não entrega fica pendente e é retomada (servidores falsos, transação desfeita)");
+
+  // 14a. PNCP: os contratos de 2026 respondem erro 500.
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      const sourceBefore = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      state.status = (url) => (url.pathname === "/v1/contratos" && url.searchParams.get("dataInicial") === "20260101" ? 500 : 200);
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      console.log(`    14a · mensagem da rodada: ${run.message}`);
+      const rows = await pncpRows(tx, agencyId);
+      const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      const parts = (source.config as { parts?: Record<string, number> }).parts ?? {};
+      const pendingKey = `contratos:${PNCP_CNPJ}:2026`;
+      check("14a · erro 500 em uma parte: a rodada fica \"partial\" (não \"failed\")", run.status === "partial" && run.failureKind === "transient");
+      check("14a · só aquela parte ficou pendente", run.pendingParts.length === 1 && run.pendingParts[0] === pendingKey, run.pendingParts.join(", "));
+      check(
+        "14a · o que veio foi gravado inteiro (2 licitações com 3 registros, 1 ata); nenhum contrato",
+        rows.procurements.length === 2 && rows.procurements.reduce((n, p) => n + p.records.length, 0) === 3 && rows.registries.length === 1 && rows.contracts.length === 0,
+      );
+      check("14a · a parte pendente não foi marcada como baixada; as outras, sim", parts[pendingKey] === undefined && Object.keys(parts).length > 0);
+      check("14a · nenhum \"sumiu da fonte\" foi registrado", (await removedCount(tx, [run.runId])) === 0);
+      check("14a · rodada \"partial\" não muda a data do último sucesso", String(source.lastSuccessAt) === String(sourceBefore.lastSuccessAt));
+      check("14a · as respostas das partes que vieram ficaram guardadas", (await tx.rawSnapshot.count({ where: { runId: run.runId } })) > 0);
+
+      state.status = () => 200;
+      const retry = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      const after = await pncpRows(tx, agencyId);
+      const linked = after.contracts.find((c) => c.numberKey === "33/2026");
+      check(
+        "14a · a rodada seguinte retoma: 4 contratos gravados, sem duplicar licitações nem atas",
+        retry.status === "success" && retry.pendingParts.length === 0 && after.contracts.length === 4 && after.procurements.length === 2 && after.registries.length === 1,
+      );
+      check("14a · o contrato 33/2026 ficou ligado à licitação e à ata", Boolean(linked?.procurementId) && Boolean(linked?.priceRegistryId));
+    });
+  });
+
+  // 14b. PNCP, ordem inversa: falta a licitação (modalidade 6); ata e contrato vêm sem ela.
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      state.status = (url) =>
+        url.pathname === "/v1/contratacoes/publicacao" && url.searchParams.get("codigoModalidadeContratacao") === "6" && url.searchParams.get("dataInicial") === "20260101" ? 500 : 200;
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      const rows = await pncpRows(tx, agencyId);
+      const loose = rows.contracts.find((c) => c.numberKey === "33/2026");
+      check(
+        "14b · falta a licitação: rodada \"partial\"; ata e contrato gravados ainda sem a ligação",
+        run.status === "partial" && rows.registries.length === 1 && rows.registries[0].procurementId === null && rows.contracts.length === 4 && loose?.procurementId === null,
+      );
+      check("14b · nenhum \"sumiu da fonte\" (o ano não veio inteiro)", (await removedCount(tx, [run.runId])) === 0);
+      state.status = () => 200;
+      const retry = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      const after = await pncpRows(tx, agencyId);
+      const linked = after.contracts.find((c) => c.numberKey === "33/2026");
+      check(
+        "14b · na rodada seguinte a licitação entra e a ata e o contrato são ligados a ela, sem duplicar",
+        retry.status === "success" && after.procurements.length === 2 && after.registries.length === 1 && after.contracts.length === 4 &&
+          Boolean(after.registries[0].procurementId) && Boolean(linked?.procurementId),
+      );
+    });
+  });
+
+  // 14c. PNCP: a fonte inteira fora do ar. Depois de 5 partes seguidas, para de pedir.
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      state.status = () => 503;
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      const rows = await pncpRows(tx, agencyId);
+      check("14c · fonte fora do ar: rodada \"failed\", falha passageira, nada gravado", run.status === "failed" && run.failureKind === "transient" && rows.procurements.length + rows.registries.length + rows.contracts.length === 0);
+      check(`14c · depois de ${MAX_CONSECUTIVE_PENDING} partes seguidas sem resposta, nenhuma outra consulta é feita`, state.hits === MAX_CONSECUTIVE_PENDING && run.pendingParts.length > MAX_CONSECUTIVE_PENDING, `${state.hits} consultas, ${run.pendingParts.length} partes pendentes`);
+    });
+  });
+
+  // 14d. CGU: agosto responde erro 500.
+  await withFakeCgu(async (_months, prepare, control) => {
+    await rolledBack(async (tx) => {
+      await prepare(tx);
+      control.status = (url) => (url.pathname === "/despesas/transferencias" && url.searchParams.get("mesAno") === "202608" ? 500 : 200);
+      const run = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      const [july, august, september] = await Promise.all(TEST_MONTHS.map((m) => rowsOfMonth(tx, m)));
+      const done = await monthsConfig(tx);
+      const augustKeys = Object.keys(done).filter((k) => k.startsWith("transferencias:") && k.endsWith(":202608"));
+      check("14d · CGU, erro 500 em agosto: rodada \"partial\", só agosto pendente", run.status === "partial" && run.pendingParts.length === 1 && run.pendingParts[0].endsWith(":202608"), run.pendingParts.join(", "));
+      check("14d · julho e setembro gravados inteiros (2 + 2 linhas); agosto sem nenhuma", july.length === 2 && september.length === 2 && august.length === 0);
+      check("14d · agosto não foi marcado como baixado", augustKeys.length === 0);
+      control.status = () => 200;
+      const retry = await quiet(() => runCollector(cgu, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      check(
+        "14d · a rodada seguinte completa agosto (6 linhas no total) sem alterar julho",
+        retry.status === "success" && (await tx.federalTransfer.count()) === 6 && JSON.stringify(await rowsOfMonth(tx, "202607")) === JSON.stringify(july),
+      );
+    });
+  });
+}
+
+async function provaBloqueio(): Promise<void> {
+  console.log("\nPROVA 15 · Bloqueio (403): a coleta para, a fonte é desligada e ninguém tenta de novo (servidor falso, transação desfeita)");
+  await withFakePncp(async (state, prepare) => {
+    await rolledBack(async (tx) => {
+      const { agencyId } = await prepare(tx);
+      // As licitações respondem; a primeira consulta de atas responde 403.
+      state.status = (url) => (url.pathname === "/v1/atas" ? 403 : 200);
+      const run = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "manual" }));
+      console.log(`    15 · mensagem da rodada: ${run.message}`);
+      const hitsAtBlock = state.hits;
+      const atasHits = state.hitsByPath["/v1/atas"] ?? 0;
+      const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "pncp" } });
+      const blocked = (source.config as { blocked?: { at?: string; reason?: string; runId?: string } }).blocked;
+      const rows = await pncpRows(tx, agencyId);
+      check("15 · resposta 403: a rodada falha como BLOQUEIO", run.status === "failed" && run.failureKind === "blocked");
+      check("15 · a coleta parou na hora: 1 só consulta ao endereço bloqueado e nenhuma depois", atasHits === 1 && (state.hitsByPath["/v1/contratos"] ?? 0) === 0, `${atasHits} consulta(s) de atas`);
+      check("15 · nada foi gravado nas tabelas", rows.procurements.length + rows.registries.length + rows.contracts.length === 0);
+      check("15 · a fonte foi desligada (is_active = false), com data, execução e motivo", source.isActive === false && Boolean(blocked?.at) && blocked?.runId === run.runId && (blocked?.reason ?? "").includes("403"));
+      check("15 · bloqueio vira aviso na hora", verdictOf(run, 1).alert === true);
+
+      // A agenda roda de novo no dia seguinte: a fonte desligada não é acessada.
+      state.status = () => 200;
+      const runsBefore = await tx.collectionRun.count();
+      const next = await quiet(() => runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: "cron" }));
+      check("15 · rodada seguinte: fonte desligada, NENHUMA consulta e nenhuma execução criada", next.status === "skipped" && state.hits === hitsAtBlock && (await tx.collectionRun.count()) === runsBefore);
+      check("15 · fonte desligada não gera aviso repetido", verdictOf(next, 0).alert === false);
+      const health = await sourcesHealth(tx, ["pncp"]);
+      check("15 · o Vigia mostra a fonte como \"desligada por bloqueio\", sem aviso", health[0]?.state === "blocked");
+    });
+  });
+}
+
+async function provaAvisos(): Promise<void> {
+  console.log("\nPROVA 16 · Avisos: 3 rodadas seguidas sem sucesso e fonte parada (transação desfeita)");
+  const transient = (status: "failed" | "partial"): RunSummary => ({
+    runId: "x", status, failureKind: "transient", itemsFetched: 0, itemsUpserted: 0, itemsChanged: 0, snapshotsSaved: 0, requests: 1, pendingParts: ["p"], message: null,
+  });
+  await rolledBack(async (tx) => {
+    const source = await tx.dataSource.findUniqueOrThrow({ where: { slug: "ibge" } });
+    check("16 · ponto de partida: a última rodada do IBGE foi um sucesso (0 sem sucesso)", (await runsWithoutSuccess(tx, source.id)) === 0);
+    const base = Date.now();
+    const add = (status: "failed" | "partial" | "success" | "suspicious", trigger: string, n: number) =>
+      tx.collectionRun.create({ data: { sourceId: source.id, status, trigger, startedAt: new Date(base + n * 1000), finishedAt: new Date(base + n * 1000 + 1) } });
+
+    await add("failed", "cron", 1);
+    const one = await runsWithoutSuccess(tx, source.id);
+    check("16 · 1ª falha passageira: sem aviso (job verde, com alerta amarelo)", one === 1 && verdictOf(transient("failed"), one).alert === false);
+    await add("partial", "cron", 2);
+    const two = await runsWithoutSuccess(tx, source.id);
+    check("16 · 2ª rodada seguida sem sucesso (\"partial\"): ainda sem aviso", two === 2 && verdictOf(transient("partial"), two).alert === false);
+    await add("failed", TEST_TRIGGER, 3);
+    check("16 · rodada de teste não entra na conta", (await runsWithoutSuccess(tx, source.id)) === 2);
+    await add("failed", "cron", 4);
+    const three = await runsWithoutSuccess(tx, source.id);
+    check("16 · 3ª rodada seguida sem sucesso: AVISO (job vermelho)", three === 3 && verdictOf(transient("failed"), three).alert === true);
+    await add("success", "cron", 5);
+    check("16 · um sucesso zera a conta", (await runsWithoutSuccess(tx, source.id)) === 0);
+
+    check("16 · \"suspicious\" vira aviso na hora", verdictOf({ ...transient("failed"), status: "suspicious", failureKind: null }, 1).alert === true);
+    check("16 · erro de formato ou do banco vira aviso na hora", verdictOf({ ...transient("failed"), failureKind: "error" }, 1).alert === true);
+
+    // Vigia: fonte parada há mais que o dobro do intervalo.
+    check(
+      "16 · intervalo lido da agenda: diária = 24 h, semanal = 168 h, mensal = 744 h, a cada 6 h = 6 h",
+      intervalHours("17 4 * * *") === 24 && intervalHours("23 7 * * 3") === 168 && intervalHours("0 6 5 * *") === 744 && intervalHours("0 */6 * * *") === 6,
+    );
+    const hoursAgo = (h: number) => new Date(Date.now() - h * 3_600_000);
+    await tx.dataSource.update({ where: { slug: "siconfi" }, data: { schedule: "17 4 * * *", isActive: true, lastSuccessAt: hoursAgo(47) } });
+    await tx.dataSource.update({ where: { slug: "pncp" }, data: { schedule: "7 5 * * *", isActive: true, lastSuccessAt: hoursAgo(49) } });
+    await tx.dataSource.update({ where: { slug: "ibge" }, data: { schedule: "23 7 * * 4", isActive: true, lastSuccessAt: hoursAgo(24 * 13) } });
+    await tx.dataSource.update({ where: { slug: "transparencia_federal" }, data: { schedule: "23 7 * * 3", isActive: true, lastSuccessAt: hoursAgo(24 * 15) } });
+    const health = Object.fromEntries((await sourcesHealth(tx, ["siconfi", "pncp", "ibge", "transparencia_federal"])).map((h) => [h.slug, h.state]));
+    check("16 · diária parada há 47 h: em dia; há 49 h: PARADA", health.siconfi === "ok" && health.pncp === "stale");
+    check("16 · semanal parada há 13 dias: em dia; há 15 dias: PARADA", health.ibge === "ok" && health.transparencia_federal === "stale");
+    await tx.dataSource.update({ where: { slug: "pncp" }, data: { isActive: false } });
+    check("16 · fonte desligada à mão não gera aviso de parada", (await sourcesHealth(tx, ["pncp"]))[0].state === "off");
+  });
+}
+
+async function provaFiltroDoLog(): Promise<void> {
+  console.log("\nPROVA 17 · Log público: o filtro esconde segredo, endereço do banco, CPF e dados de linha (nada é gravado)");
+  const formatted = "529.982.247-25";
+  check("17 · CPF só com dígitos é escondido", !redact(`fornecedor ${TEST_CPF} recusado`).includes(TEST_CPF));
+  check("17 · CPF formatado é escondido", !redact(`CPF ${formatted}, conforme o processo`).includes(formatted));
+  check("17 · o CPF já mascarado continua legível", redact(`documento ${TEST_CPF_MASKED}`).includes(TEST_CPF_MASKED));
+  check("17 · CNPJ (14 dígitos) e identificador do PNCP não são confundidos com CPF", redact(`${PNCP_CNPJ}-1-000006/2026`) === `${PNCP_CNPJ}-1-000006/2026`);
+  const dbUrl = "postgresql://postgres.abcdefghijklmnopqrst:senha-de-teste@aws-0-sa-east-1.pooler.supabase.com:5432/postgres";
+  const hidden = redact(`Can't reach database server at aws-0-sa-east-1.pooler.supabase.com:5432 (user postgres.abcdefghijklmnopqrst) ${dbUrl}`);
+  check("17 · URL do banco, servidor e usuário do pooler são escondidos", !/supabase|senha-de-teste|abcdefghijklmnopqrst/.test(hidden), hidden);
+
+  // Erro do banco com os dados da linha: só o tipo e a última linha ficam.
+  class PrismaClientKnownRequestError extends Error {
+    code = "P2002";
+  }
+  const dbError = new PrismaClientKnownRequestError(
+    `\nInvalid \`tx.supplier.createMany()\` invocation:\n{ data: [ { name: "FULANA DE TAL DA PROVA", document: "${TEST_CPF}" } ] }\n\n` +
+      `Unique constraint failed. Key (supplier_key)=(cpf:${TEST_CPF_MASKED}:FULANA DE TAL DA PROVA) already exists.`,
+  );
+  const summary = errorMessage(dbError);
+  console.log(`    17 · como o erro do banco aparece no log: ${summary}`);
+  check("17 · erro do banco: nome da pessoa e CPF não vão para o log", !summary.includes("FULANA") && !summary.includes(TEST_CPF) && summary.includes("P2002"));
+  check("17 · erro comum (formato da resposta) continua legível", errorMessage(new Error("Resposta do PNCP fora do formato esperado")).includes("fora do formato"));
+
+  // Uma rodada inteira do PNCP com o servidor falso: nada sensível no log.
+  await withFakePncp(async (_state, prepare) => {
+    await rolledBack(async (tx) => {
+      await prepare(tx);
+      const lines: string[] = [];
+      const realLog = console.log;
+      console.log = (...args: unknown[]) => void lines.push(args.join(" "));
+      try {
+        await runCollector(pncp, OPTIONS, { db: tx, http: strictLocalHttp(), trigger: TEST_TRIGGER });
+      } finally {
+        console.log = realLog;
+      }
+      const all = lines.join("\n");
+      check(
+        "17 · log de uma rodada do PNCP: sem CPF, sem nome de pessoa física, sem usuário, sem URL de banco",
+        lines.length > 0 && !all.includes(TEST_CPF) && !all.includes(formatted) && !/FULANA|BELTRANO/.test(all) && !all.includes(TEST_USER) && !/postgres(ql)?:\/\//.test(all),
+        `${lines.length} linhas`,
+      );
+    });
+  });
+}
+
 async function main(): Promise<void> {
   const before = await counts(prisma);
   console.log(`Banco antes das provas: ${JSON.stringify(before)}`);
@@ -1369,6 +1643,10 @@ async function main(): Promise<void> {
   await provaPncpSuspeita();
   await provaPncpBoletim();
   await provaFormatoSiconfiIbge();
+  await provaPartePendente();
+  await provaBloqueio();
+  await provaAvisos();
+  await provaFiltroDoLog();
 
   const after = await counts(prisma);
   console.log(`\nBanco depois das provas: ${JSON.stringify(after)}`);

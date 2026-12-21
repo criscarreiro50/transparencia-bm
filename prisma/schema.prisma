@@ -1,5 +1,5 @@
 // ============================================================
-// transparencia-bm — Schema Prisma v1.5 (21/12/2026)
+// transparencia-bm — Schema Prisma v1.6 (21/12/2026)
 // Portal "O Dinheiro é Nosso" — começa por Barra Mansa (RJ)
 // Banco: PostgreSQL (Supabase, projeto odinheiroenosso, São Paulo)
 //
@@ -30,6 +30,9 @@
 // Mudança da v1.3: FiscalEntry ganhou "unit" (reais ou percentual).
 // Mudança da v1.4: FederalTransfer ganhou "quem recebeu" e a quantidade
 // de beneficiados.
+//
+// Mudança da v1.6 (coleta automática): RunStatus ganha "partial"
+// (a fonte não entregou alguma parte; o resto foi gravado).
 //
 // Mudanças da v1.5 (coletor do PNCP):
 // 1. Órgãos: CNPJ confirmado (sim/não) e as fontes da confirmação.
@@ -80,6 +83,10 @@ enum RunStatus {
   success
   failed
   suspicious
+  // v1.6: a fonte não entregou alguma parte (rede, erro 5xx). O que veio
+  // foi gravado inteiro; o que faltou fica para a rodada seguinte.
+  // Não atualiza lastSuccessAt.
+  partial
 }
 
 enum ChangeType {

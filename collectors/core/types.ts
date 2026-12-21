@@ -33,6 +33,9 @@ export type CollectOptions = {
   force: boolean;
   // Só para teste: troca toda resposta por uma vazia, sem acessar a fonte.
   simulateEmpty: boolean;
+  // Roda mesmo com a fonte desligada (is_active = false). Só à mão, para
+  // testar um coletor novo antes de ligar a fonte.
+  includeInactive?: boolean;
 };
 
 export type CollectorContext = {
@@ -43,6 +46,12 @@ export type CollectorContext = {
   http: HttpClient;
   options: CollectOptions;
   log: (message: string) => void;
+  // Baixa UMA parte da coleta (um mês, um órgão e ano). Se a fonte não
+  // responder (rede, erro 5xx, limite), a parte fica "pendente", a coleta
+  // segue com as outras e esta função devolve uma lista vazia. O que foi
+  // baixado é guardado na hora (resposta bruta). Bloqueio (403) e erro de
+  // formato não são tolerados: interrompem a coleta.
+  part: (key: string, download: () => Promise<RawItem[]>) => Promise<RawItem[]>;
 };
 
 export interface Collector {

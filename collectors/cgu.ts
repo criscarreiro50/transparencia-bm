@@ -221,7 +221,7 @@ async function fetchPages(
 async function fetchCgu(ctx: CollectorContext): Promise<RawItem[]> {
   const key = process.env.PORTAL_TRANSPARENCIA_KEY ?? "";
   if (!key && !ctx.options.simulateEmpty) {
-    throw new Error("Falta a variável PORTAL_TRANSPARENCIA_KEY no .env.");
+    throw new Error("Falta a variável PORTAL_TRANSPARENCIA_KEY (no .env ou, no GitHub Actions, nos secrets).");
   }
   // A chave vai só no cabeçalho: nunca em endereço, log ou resposta guardada.
   const headers = { "chave-api-dados": key };
@@ -243,44 +243,55 @@ async function fetchCgu(ctx: CollectorContext): Promise<RawItem[]> {
     const ibge = m.ibgeCode;
     for (const month of months) {
       if (wanted("transferencias", ibge, month)) {
+        // ctx.part: se a fonte não responder, só este mês fica pendente
+        // (não entra em config.months) e a rodada seguinte o baixa de novo.
         raw.push(
-          ...(await fetchPages(
-            ctx,
-            headers,
-            "transferencias",
-            ibge,
-            month,
-            (page) => `${base}${ENDPOINTS.transferencias}?mesAno=${month}&codigoIbge=${ibge}&pagina=${page}`,
-            isLegalEntityTransfer,
+          ...(await ctx.part(`transferencias:${ibge}:${month}`, () =>
+            fetchPages(
+              ctx,
+              headers,
+              "transferencias",
+              ibge,
+              month,
+              (page) => `${base}${ENDPOINTS.transferencias}?mesAno=${month}&codigoIbge=${ibge}&pagina=${page}`,
+              isLegalEntityTransfer,
+            ),
           )),
         );
       }
       for (const benefit of BENEFITS) {
         if (!wanted(benefit, ibge, month)) continue;
-        const items = await fetchPages(
-          ctx,
-          headers,
-          benefit,
-          ibge,
-          month,
-          (page) => `${base}${ENDPOINTS[benefit]}?mesAno=${month}&codigoIbge=${ibge}&pagina=${page}`,
-          () => true,
-        );
-        if (!ctx.options.simulateEmpty) {
-          for (const item of items) assertNoPersonFields(parseList(item.body, item.url), item.url);
-        }
+        // A conferência de campo de pessoa acontece ANTES de a resposta ser
+        // guardada: se houver, a coleta para e nada daquela resposta fica.
+        const items = await ctx.part(`${benefit}:${ibge}:${month}`, async () => {
+          const pages = await fetchPages(
+            ctx,
+            headers,
+            benefit,
+            ibge,
+            month,
+            (page) => `${base}${ENDPOINTS[benefit]}?mesAno=${month}&codigoIbge=${ibge}&pagina=${page}`,
+            () => true,
+          );
+          if (!ctx.options.simulateEmpty) {
+            for (const item of pages) assertNoPersonFields(parseList(item.body, item.url), item.url);
+          }
+          return pages;
+        });
         raw.push(...items);
       }
     }
     raw.push(
-      ...(await fetchPages(
-        ctx,
-        headers,
-        "convenios",
-        ibge,
-        "",
-        (page) => `${base}${ENDPOINTS.convenios}?codigoIBGE=${ibge}&pagina=${page}`,
-        isLegalEntityAgreement,
+      ...(await ctx.part(`convenios:${ibge}`, () =>
+        fetchPages(
+          ctx,
+          headers,
+          "convenios",
+          ibge,
+          "",
+          (page) => `${base}${ENDPOINTS.convenios}?codigoIBGE=${ibge}&pagina=${page}`,
+          isLegalEntityAgreement,
+        ),
       )),
     );
   }

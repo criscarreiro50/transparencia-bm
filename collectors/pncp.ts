@@ -295,6 +295,10 @@ async function fetchPncp(ctx: CollectorContext): Promise<RawItem[]> {
   const until = (year: number) => (year === currentYear ? today : `${year}1231`);
 
   const stats: SanitizeStats = { userFields: 0, cpfs: 0 };
+  // Cada parte (um ano de uma modalidade, ou de um órgão) passa por
+  // ctx.part: se a fonte não responder, só aquela parte fica pendente e a
+  // rodada seguinte a baixa de novo (ela não entra em config.parts, ou é
+  // do ano corrente ou do anterior, que são sempre baixados).
   const raw: RawItem[] = [];
   for (const m of municipalities) {
     if (m.agencies.length === 0) continue;
@@ -303,10 +307,10 @@ async function fetchPncp(ctx: CollectorContext): Promise<RawItem[]> {
         const partKey = `licitacoes:${m.ibgeCode}:${year}:m${modality}`;
         if (!wanted(partKey, year)) continue;
         raw.push(
-          ...(await fetchPart(ctx, stats, { dataset: "licitacoes", partKey, year, owner: m.ibgeCode }, (page) =>
+          ...(await ctx.part(partKey, () => fetchPart(ctx, stats, { dataset: "licitacoes", partKey, year, owner: m.ibgeCode }, (page) =>
             `${base}/v1/contratacoes/publicacao?dataInicial=${year}0101&dataFinal=${until(year)}` +
             `&codigoModalidadeContratacao=${modality}&codigoMunicipioIbge=${m.ibgeCode}&pagina=${page}&tamanhoPagina=${PAGE_SIZE.licitacoes}`,
-          )),
+          ))),
         );
       }
     }
@@ -317,9 +321,9 @@ async function fetchPncp(ctx: CollectorContext): Promise<RawItem[]> {
         // As atas são filtradas pelo período de VIGÊNCIA: a mesma ata pode
         // aparecer em mais de um ano. O coletor junta pelo identificador.
         raw.push(
-          ...(await fetchPart(ctx, stats, { dataset: "atas", partKey, year, owner: agency.cnpj }, (page) =>
+          ...(await ctx.part(partKey, () => fetchPart(ctx, stats, { dataset: "atas", partKey, year, owner: agency.cnpj }, (page) =>
             `${base}/v1/atas?dataInicial=${year}0101&dataFinal=${year}1231&cnpj=${agency.cnpj}&pagina=${page}&tamanhoPagina=${PAGE_SIZE.atas}`,
-          )),
+          ))),
         );
       }
     }
@@ -328,9 +332,9 @@ async function fetchPncp(ctx: CollectorContext): Promise<RawItem[]> {
         const partKey = `contratos:${agency.cnpj}:${year}`;
         if (!wanted(partKey, year)) continue;
         raw.push(
-          ...(await fetchPart(ctx, stats, { dataset: "contratos", partKey, year, owner: agency.cnpj }, (page) =>
+          ...(await ctx.part(partKey, () => fetchPart(ctx, stats, { dataset: "contratos", partKey, year, owner: agency.cnpj }, (page) =>
             `${base}/v1/contratos?dataInicial=${year}0101&dataFinal=${until(year)}&cnpjOrgao=${agency.cnpj}&pagina=${page}&tamanhoPagina=${PAGE_SIZE.contratos}`,
-          )),
+          ))),
         );
       }
     }
